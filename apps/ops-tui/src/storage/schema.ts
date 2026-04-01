@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const MIGRATIONS: Record<number, string> = {
   1: `
@@ -115,5 +115,40 @@ CREATE INDEX IF NOT EXISTS idx_reply_queue_status ON reply_queue(status);
 CREATE INDEX IF NOT EXISTS idx_reply_audit_reply_id ON reply_audit_log(reply_queue_id);
 CREATE INDEX IF NOT EXISTS idx_conv_memory_session ON conversation_memory(session_id);
 CREATE INDEX IF NOT EXISTS idx_conv_memory_created ON conversation_memory(session_id, created_at);
+`,
+
+  // M3-1: Reply queue schema + audit log tables (safety foundation)
+  // Every reply lifecycle event must be auditable.
+  2: `
+CREATE TABLE IF NOT EXISTS reply_queue_v2 (
+  id TEXT PRIMARY KEY,
+  rule_id TEXT NOT NULL REFERENCES monitor_rules(id),
+  alert_id TEXT NOT NULL REFERENCES alerts(id),
+  target_type TEXT NOT NULL CHECK(target_type IN ('group', 'private')),
+  target_id TEXT NOT NULL,
+  generated_reply TEXT NOT NULL,
+  source_context TEXT,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'pending', 'approved', 'rejected', 'sent', 'failed')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  sent_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reply_audit_log_v2 (
+  id TEXT PRIMARY KEY,
+  reply_id TEXT NOT NULL REFERENCES reply_queue_v2(id),
+  action TEXT NOT NULL CHECK(action IN ('generated', 'approved', 'rejected', 'edited', 'sent', 'failed')),
+  actor TEXT NOT NULL CHECK(actor IN ('user', 'system')),
+  detail TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_rule_id ON reply_queue_v2(rule_id);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_alert_id ON reply_queue_v2(alert_id);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_target ON reply_queue_v2(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_status ON reply_queue_v2(status);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_created ON reply_queue_v2(created_at);
+CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_reply_id ON reply_audit_log_v2(reply_id);
+CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_action ON reply_audit_log_v2(action);
+CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_created ON reply_audit_log_v2(created_at);
 `,
 };
