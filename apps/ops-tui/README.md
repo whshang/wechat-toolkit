@@ -31,12 +31,14 @@ npm run dev
 
 ## First-run setup
 
-On first launch, the app opens a setup wizard and asks for:
-1. Base URL
-2. API key
-3. Model name
-
-After entering the model name, the app queries `https://models.dev/api.json` and tries to fill model metadata such as context window and output limit.
+On first launch, the app opens a setup wizard and guides you through:
+1. **Base URL** — e.g. `https://api.anthropic.com` or any Anthropic-compatible proxy
+2. **API key** — stored locally only
+3. **Model name** — auto-enriched with metadata from `models.dev`
+4. **Confirm & test** — an action menu at the final step:
+   - 🔍 **Test Connection** — sends a minimal request to verify the API key works before saving. Reports detailed diagnostics (timeout, 401/403/404, rate limits). Tries both Anthropic `/v1/messages` and OpenAI-compatible `/v1/chat/completions` endpoints.
+   - 💾 **Save & Continue** — persist config and enter agent mode
+   - ← **Back** — return to edit the model name
 
 The config is stored locally at:
 

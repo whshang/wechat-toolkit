@@ -106,6 +106,9 @@ export async function executeLocalCommand(input: string, config: OpsTuiConfig | 
       return { text: helpText(config), status: 'Help' };
     case 'setup':
       return { text: 'Re-opening setup wizard...', status: 'Setup', reopenSetup: true };
+    case 'clear-test':
+      // This is handled by reopening /setup which resets state
+      return { text: 'Use /setup to re-enter wizard. Test results will reset automatically.', status: 'Info' };
     case 'config':
       if (!config) {
         return { text: 'No config found. Run /setup to configure the app.', status: 'Config missing' };

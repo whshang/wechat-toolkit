@@ -2,14 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 
 import { createWechatOpsAgent } from './agent/create-agent.js';
-import { type OpsTuiConfig, loadAppConfig, saveAppConfig } from './config/app-config.js';
+import { type ApiTestResult, type OpsTuiConfig, loadAppConfig, saveAppConfig, testApiConnection } from './config/app-config.js';
 import { lookupModelMetadata } from './config/models-dev.js';
 import { executeLocalCommand } from './lib/local-commands.js';
 import { ChatScreen, type ChatMessage } from './screens/chat-screen.js';
 import { InboxScreen } from './screens/inbox-screen.js';
 import { MonitorScreen } from './screens/monitor-screen.js';
 import { ReplyQueueScreen } from './screens/reply-queue-screen.js';
-import { SetupScreen, type SetupDraft, type SetupStep } from './screens/setup-screen.js';
+import { SetupScreen, type ConfirmAction, type SetupDraft, type SetupStep } from './screens/setup-screen.js';
 import { clearSession, loadSession, saveSession } from './storage/session.js';
 
 type TabKey = 'chat' | 'inbox' | 'monitor' | 'reply-queue';
@@ -163,6 +163,8 @@ export function App() {
   const [setupStep, setSetupStep] = useState<SetupStep>('baseUrl');
   const [setupDraft, setSetupDraft] = useState<SetupDraft>(createInitialDraft());
   const [setupError, setSetupError] = useState('');
+  const [setupTestResult, setSetupTestResult] = useState<ApiTestResult | null>(null);
+  const [setupTesting, setSetupTesting] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [restorePrompt, setRestorePrompt] = useState(false);
   const [pendingSession, setPendingSession] = useState<ChatMessage[] | null>(null);
@@ -276,18 +278,41 @@ export function App() {
       }
       return;
     }
+  }
 
-    if (setupStep === 'confirm') {
-      const normalized = prompt.toLowerCase();
-      if (normalized === 'back') {
-        setSetupStep('model');
-        return;
-      }
-      if (normalized !== 'save') {
-        setSetupError('Enter `save` to persist the config, or `back` to edit it.');
-        return;
-      }
+  async function handleSetupAction(action: ConfirmAction) {
+    setSetupError('');
 
+    if (action === 'back') {
+      setSetupStep('model');
+      return;
+    }
+
+    if (action === 'test') {
+      setSetupTesting(true);
+      setStatus('Testing API connection...');
+      try {
+        const result = await testApiConnection(
+          setupDraft.baseUrl,
+          setupDraft.apiKey,
+          setupDraft.model,
+        );
+        setSetupTestResult(result);
+        setStatus(result.ok ? 'Connection test passed' : 'Connection test failed');
+      } catch (error) {
+        setSetupTestResult({
+          ok: false,
+          status: null,
+          message: `Test error: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        setStatus('Connection test error');
+      } finally {
+        setSetupTesting(false);
+      }
+      return;
+    }
+
+    if (action === 'save') {
       setBusy(true);
       setStatus('Saving config...');
       try {
@@ -382,6 +407,8 @@ export function App() {
           setSetupStep('baseUrl');
           setSetupDraft(createInitialDraft());
           setSetupError('');
+          setSetupTestResult(null);
+          setSetupTesting(false);
         }
         return;
       }
@@ -422,8 +449,11 @@ export function App() {
             draft={setupDraft}
             busy={busy}
             error={setupError}
+            testResult={setupTestResult}
+            testing={setupTesting}
             onChange={setInput}
             onSubmit={(value) => void handleSetupSubmit(value)}
+            onAction={(action) => void handleSetupAction(action)}
           />
         </Box>
       ) : (
