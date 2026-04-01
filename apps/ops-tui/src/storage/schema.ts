@@ -42,33 +42,6 @@ CREATE TABLE IF NOT EXISTS alerts (
   resolved_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS reply_queue (
-  id TEXT PRIMARY KEY,
-  alert_id TEXT REFERENCES alerts(id),
-  rule_id TEXT REFERENCES monitor_rules(id),
-  target_type TEXT NOT NULL CHECK(target_type IN ('group','private')),
-  target_id TEXT NOT NULL,
-  target_name TEXT,
-  reply_content TEXT NOT NULL,
-  source_context TEXT,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','sent','failed')),
-  mode TEXT NOT NULL DEFAULT 'review' CHECK(mode IN ('review','auto')),
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  approved_at TEXT,
-  sent_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS reply_audit_log (
-  id TEXT PRIMARY KEY,
-  reply_queue_id TEXT NOT NULL REFERENCES reply_queue(id),
-  action TEXT NOT NULL CHECK(action IN ('generated','approved','edited','sent','failed','rejected')),
-  actor TEXT NOT NULL DEFAULT 'operator',
-  original_content TEXT,
-  final_content TEXT,
-  error_message TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
 CREATE TABLE IF NOT EXISTS target_whitelist (
   id TEXT PRIMARY KEY,
   target_type TEXT NOT NULL CHECK(target_type IN ('group','contact')),
@@ -113,16 +86,19 @@ CREATE INDEX IF NOT EXISTS idx_alerts_rule_id ON alerts(rule_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_unresolved ON alerts(is_resolved) WHERE is_resolved = 0;
 CREATE INDEX IF NOT EXISTS idx_alerts_dedupe ON alerts(dedupe_key);
-CREATE INDEX IF NOT EXISTS idx_reply_queue_status ON reply_queue(status);
-CREATE INDEX IF NOT EXISTS idx_reply_audit_reply_id ON reply_audit_log(reply_queue_id);
 CREATE INDEX IF NOT EXISTS idx_conv_memory_session ON conversation_memory(session_id);
 CREATE INDEX IF NOT EXISTS idx_conv_memory_created ON conversation_memory(session_id, created_at);
 `,
 
-  // M3-1: Reply queue schema + audit log tables (safety foundation)
-  // Every reply lifecycle event must be auditable.
+  // M2: Replace v1 reply_queue / reply_audit_log with unified canonical schema.
+  // Reply queue tracks pending replies and their lifecycle status;
+  // audit log records every meaningful action taken on a reply queue item.
   2: `
-CREATE TABLE IF NOT EXISTS reply_queue_v2 (
+-- Drop orphaned v1 tables (v2 is the active definition in code)
+DROP TABLE IF EXISTS reply_audit_log;
+DROP TABLE IF EXISTS reply_queue;
+
+CREATE TABLE IF NOT EXISTS reply_queue (
   id TEXT PRIMARY KEY,
   rule_id TEXT NOT NULL REFERENCES monitor_rules(id),
   alert_id TEXT NOT NULL REFERENCES alerts(id),
@@ -135,23 +111,23 @@ CREATE TABLE IF NOT EXISTS reply_queue_v2 (
   sent_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS reply_audit_log_v2 (
+CREATE TABLE IF NOT EXISTS reply_audit_log (
   id TEXT PRIMARY KEY,
-  reply_id TEXT NOT NULL REFERENCES reply_queue_v2(id),
+  reply_id TEXT NOT NULL REFERENCES reply_queue(id),
   action TEXT NOT NULL CHECK(action IN ('generated', 'approved', 'rejected', 'edited', 'sent', 'failed')),
-  actor TEXT NOT NULL CHECK(actor IN ('user', 'system')),
+  actor TEXT NOT NULL DEFAULT 'user',
   detail TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_rule_id ON reply_queue_v2(rule_id);
-CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_alert_id ON reply_queue_v2(alert_id);
-CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_target ON reply_queue_v2(target_type, target_id);
-CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_status ON reply_queue_v2(status);
-CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_created ON reply_queue_v2(created_at);
-CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_reply_id ON reply_audit_log_v2(reply_id);
-CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_action ON reply_audit_log_v2(action);
-CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_created ON reply_audit_log_v2(created_at);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_rule_id ON reply_queue(rule_id);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_alert_id ON reply_queue(alert_id);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_target ON reply_queue(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_status ON reply_queue(status);
+CREATE INDEX IF NOT EXISTS idx_reply_queue_created ON reply_queue(created_at);
+CREATE INDEX IF NOT EXISTS idx_reply_audit_log_reply_id ON reply_audit_log(reply_id);
+CREATE INDEX IF NOT EXISTS idx_reply_audit_log_action ON reply_audit_log(action);
+CREATE INDEX IF NOT EXISTS idx_reply_audit_log_created ON reply_audit_log(created_at);
 `,
 
   // M3-4: Whitelist and cooldown safety gates for reply send
@@ -192,7 +168,7 @@ CREATE TABLE IF NOT EXISTS send_cooldown (
 -- ─── Safety gate evaluation log (records every gate check result) ───
 CREATE TABLE IF NOT EXISTS safety_gate_log (
   id TEXT PRIMARY KEY,
-  reply_id TEXT NOT NULL REFERENCES reply_queue_v2(id),
+  reply_id TEXT NOT NULL REFERENCES reply_queue(id),
   gate_name TEXT NOT NULL CHECK(gate_name IN ('whitelist', 'stoplist', 'keyword_stoplist', 'cooldown', 'mode_check')),
   result TEXT NOT NULL CHECK(result IN ('pass', 'fail', 'skip')),
   detail TEXT,

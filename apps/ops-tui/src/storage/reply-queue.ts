@@ -54,7 +54,7 @@ export function createReplyQueue(
   const db = getDb();
   const id = crypto.randomUUID();
   const stmt = db.prepare(
-    `INSERT INTO reply_queue_v2 (id, rule_id, alert_id, target_type, target_id, generated_reply, source_context)
+    `INSERT INTO reply_queue (id, rule_id, alert_id, target_type, target_id, generated_reply, source_context)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
   stmt.run(id, rule_id, alert_id, target_type, target_id, generated_reply, source_context ?? null);
@@ -68,7 +68,7 @@ export function createReplyQueue(
 // Get reply queue item by ID
 export function getReplyQueueById(id: string): ReplyQueueRow | undefined {
   const db = getDb();
-  return db.prepare('SELECT * FROM reply_queue_v2 WHERE id = ?').get(id) as ReplyQueueRow | undefined;
+  return db.prepare('SELECT * FROM reply_queue WHERE id = ?').get(id) as ReplyQueueRow | undefined;
 }
 
 // Valid status transitions
@@ -101,7 +101,7 @@ export function updateReplyStatus(
   }
 
   const stmt = db.prepare(
-    `UPDATE reply_queue_v2 SET status = ?, sent_at = ? WHERE id = ?`
+    `UPDATE reply_queue SET status = ?, sent_at = ? WHERE id = ?`
   );
   stmt.run(newStatus, newStatus === 'sent' ? now : null, id);
 
@@ -126,7 +126,7 @@ export interface ReplyQueueFilter {
 // List reply queue with optional filters
 export function listReplyQueue(filter: ReplyQueueFilter = {}): ReplyQueueRow[] {
   const db = getDb();
-  let sql = 'SELECT * FROM reply_queue_v2 WHERE 1=1';
+  let sql = 'SELECT * FROM reply_queue WHERE 1=1';
   const params: any[] = [];
 
   if (filter.status) {
@@ -160,7 +160,7 @@ export function listReplyQueue(filter: ReplyQueueFilter = {}): ReplyQueueRow[] {
 export function getAuditHistory(reply_id: string): ReplyAuditLogRow[] {
   const db = getDb();
   return db.prepare(
-    'SELECT * FROM reply_audit_log_v2 WHERE reply_id = ? ORDER BY created_at ASC'
+    'SELECT * FROM reply_audit_log WHERE reply_id = ? ORDER BY created_at ASC'
   ).all(reply_id) as ReplyAuditLogRow[];
 }
 
@@ -174,18 +174,18 @@ export function addAuditLog(
   const db = getDb();
   const id = crypto.randomUUID();
   const stmt = db.prepare(
-    'INSERT INTO reply_audit_log_v2 (id, reply_id, action, actor, detail) VALUES (?, ?, ?, ?, ?)'
+    'INSERT INTO reply_audit_log (id, reply_id, action, actor, detail) VALUES (?, ?, ?, ?, ?)'
   );
   stmt.run(id, reply_id, action, actor, detail ?? null);
 
-  return db.prepare('SELECT * FROM reply_audit_log_v2 WHERE id = ?').get(id) as ReplyAuditLogRow;
+  return db.prepare('SELECT * FROM reply_audit_log WHERE id = ?').get(id) as ReplyAuditLogRow;
 }
 
 // Get all audit logs (admin view, paginated)
 export function listAuditLogs(limit = 100, offset = 0): ReplyAuditLogRow[] {
   const db = getDb();
   return db.prepare(
-    'SELECT * FROM reply_audit_log_v2 ORDER BY created_at DESC LIMIT ? OFFSET ?'
+    'SELECT * FROM reply_audit_log ORDER BY created_at DESC LIMIT ? OFFSET ?'
   ).all(limit, offset) as ReplyAuditLogRow[];
 }
 
@@ -221,7 +221,7 @@ export function approveReply(replyId: string): {
   }
 
   const now = new Date().toISOString();
-  db.prepare(`UPDATE reply_queue_v2 SET status = 'approved' WHERE id = ?`).run(replyId);
+  db.prepare(`UPDATE reply_queue SET status = 'approved' WHERE id = ?`).run(replyId);
   addAuditLog(replyId, 'approved', 'user', `Reply approved (status: ${current.status} → approved)`);
 
   // Evaluate safety gates (always, for audit trail)
@@ -274,7 +274,7 @@ export function sendReply(replyId: string): {
     // Block send — record the failure
     const failedGates = safetyEval.gates.filter(g => !g.passed);
     const reasons = failedGates.map(g => `${g.name}: ${g.reason}`).join('; ');
-    db.prepare(`UPDATE reply_queue_v2 SET status = 'rejected' WHERE id = ?`).run(replyId);
+    db.prepare(`UPDATE reply_queue SET status = 'rejected' WHERE id = ?`).run(replyId);
     addAuditLog(replyId, 'rejected', 'system', `Send blocked by safety gates: ${reasons}`);
 
     return {
@@ -286,7 +286,7 @@ export function sendReply(replyId: string): {
 
   // All gates passed — execute send
   const now = new Date().toISOString();
-  db.prepare(`UPDATE reply_queue_v2 SET status = 'sent', sent_at = ? WHERE id = ?`).run(now, replyId);
+  db.prepare(`UPDATE reply_queue SET status = 'sent', sent_at = ? WHERE id = ?`).run(now, replyId);
   addAuditLog(replyId, 'sent', 'system', `Reply sent successfully after all safety gates passed`);
 
   // Record cooldown for this target
