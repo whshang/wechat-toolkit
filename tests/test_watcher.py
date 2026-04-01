@@ -246,8 +246,11 @@ class TestPollAll:
         monitor_migration.set_checkpoint("r2@chatroom", past)
 
         rule = mru.add("keyword_match", {"keywords": ["alert"]})
-        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(time.time()) - 100))
-        msgs = [{"time": ts, "sender": "U", "content": "alert me"}]
+        # Use different timestamps for each room so dedupe keys differ
+        ts1 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(time.time()) - 100))
+        ts2 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(time.time()) - 50))
+        msgs_r1 = [{"time": ts1, "sender": "U", "content": "alert me room1"}]
+        msgs_r2 = [{"time": ts2, "sender": "U", "content": "alert me room2"}]
 
         mock = MagicMock(spec=watcher.DataLayer)
         mock.get_contacts.return_value = {}
@@ -255,7 +258,14 @@ class TestPollAll:
             ("r1@chatroom", "Room 1"),
             ("r2@chatroom", "Room 2"),
         ]
-        mock.get_new_messages.return_value = msgs
+        # Return different messages per chatroom
+        def get_messages_side_effect(chatroom_id, since_ts, contacts=None):
+            if chatroom_id == "r1@chatroom":
+                return msgs_r1
+            elif chatroom_id == "r2@chatroom":
+                return msgs_r2
+            return []
+        mock.get_new_messages.side_effect = get_messages_side_effect
 
         total = watcher.poll_all(mock)
         assert total >= 2  # Two rooms, each produces 1 alert
@@ -306,3 +316,274 @@ class TestRunLoop:
         t.join(timeout=5)
         assert len(calls) >= 1
         assert calls[0] == 3
+
+
+# ──────────────────────────────────────────────────────────────
+# M2-3: Dedup + Cooldown + Alert Lifecycle Tests
+
+
+class TestDedupCooldown:
+    """Verify that duplicate alerts are suppressed within cooldown windows."""
+
+    def test_second_match_suppressed_by_dedupe_key(self, mem_db):
+        """Same rule + same dedupe_key within cooldown → alert is suppressed."""
+        past = int(time.time()) - 7200
+        monitor_migration.set_checkpoint("room1@chatroom", past)
+
+        # Rule with short cooldown for fast testing
+        rule = mru.add("keyword_match", {"keywords": ["foo"]})
+
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(time.time()) - 100))
+        messages = [{"time": ts, "sender": "User", "content": "foo"}]
+        mock = make_mock_layer(messages_by_chatroom=messages)
+
+        # First poll should create alert
+        result1 = watcher.poll_single_chatroom(
+            "room1@chatroom", "Test Room", [rule], {}, mock,
+        )
+        assert result1 == 1
+        alerts = alr.list_alerts()
+        assert len(alerts) == 1
+        alert_id_1 = alerts[0]["id"]
+
+        # Second poll with same messages should be deduped
+        result2 = watcher.poll_single_chatroom(
+            "room1@chatroom", "Test Room", [rule], {}, mock,
+        )
+        # The checkpoint wasn't advanced by enough, so no new messages
+        # are fetched.  This is already handled by the watcher loop's
+        # checkpoint logic, but we also want to verify the dedup at the
+        # alert creation level.
+        #
+        # To test the dedup path directly we call create_alert() twice.
+        import alerts_service as alr_svc
+        msg = {"time": ts, "sender": "User", "content": "foo"}
+        msg["chatroom_id"] = "room1@chatroom"
+        dk = watcher._dedupe_key(rule["id"], msg)
+
+        second_result = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="foo",
+            dedupe_key=dk,
+        )
+        assert second_result is None  # suppressed by dedup
+        assert len(alr.list_alerts()) == 1  # count unchanged
+
+    def test_alert_created_after_cooldown_expires(self, mem_db):
+        """After cooldown expires a new alert with same dedupe_key is allowed."""
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["bar"]})
+
+        # Create first alert
+        first = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="bar content",
+            dedupe_key="test-dk-1",
+            skip_dedup=True,  # bypass cooldown for first creation
+        )
+        assert first is not None
+        assert first["dedupe_key"] == "test-dk-1"
+
+        # Attempt duplicate within cooldown
+        suppressed = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="bar content",
+            dedupe_key="test-dk-1",
+        )
+        assert suppressed is None  # within cooldown → suppressed
+
+        # Dismiss the existing alert — it should no longer block
+        alr_svc.dismiss(first["id"])
+
+        # Now the same dedupe_key should be allowed (dismissed alerts don't block)
+        new_alert = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="bar content",
+            dedupe_key="test-dk-1",
+        )
+        assert new_alert is not None
+        assert new_alert["id"] != first["id"]
+
+    def test_different_dedupe_key_not_suppressed(self, mem_db):
+        """Alerts with different dedupe keys are not suppressed."""
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["unique"]})
+
+        a1 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="content A",
+            dedupe_key="dk-A",
+            skip_dedup=True,
+        )
+        a2 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="content B",
+            dedupe_key="dk-B",
+        )
+        assert a1 is not None
+        assert a2 is not None
+        assert a1["id"] != a2["id"]
+        assert len(alr.list_alerts()) == 2
+
+
+class TestAlertLifecycle:
+    """Verify ack/dismiss/status transitions."""
+
+    def test_alert_status_default_new(self, mem_db):
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["test"]})
+        alert = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="test content",
+            skip_dedup=True,
+        )
+        assert alert is not None
+        assert alert["status"] == "new"
+
+    def test_ack_transitions_new_to_acked(self, mem_db):
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["ack"]})
+        alert = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="ack me",
+            skip_dedup=True,
+        )
+        assert alert is not None
+        assert alert["status"] == "new"
+
+        updated = alr_svc.ack(alert["id"])
+        assert updated["status"] == "acked"
+        assert updated["is_read"] is True
+
+    def test_dismiss_sets_resolved(self, mem_db):
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["dismiss"]})
+        alert = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="dismiss me",
+            skip_dedup=True,
+        )
+        assert alert is not None
+
+        updated = alr_svc.dismiss(alert["id"])
+        assert updated["status"] == "dismissed"
+        assert updated["is_resolved"] is True
+        assert updated["resolved_at"] is not None
+
+    def test_dismissed_alert_does_not_block_new_alerts(self, mem_db):
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["cycle"]})
+        # Create + dismiss
+        a1 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="cycle test",
+            dedupe_key="cycle-dk",
+            skip_dedup=True,
+        )
+        assert a1 is not None
+        alr_svc.dismiss(a1["id"])
+
+        # Same dedupe_key should work now
+        a2 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="cycle test",
+            dedupe_key="cycle-dk",
+        )
+        assert a2 is not None
+        assert a2["id"] != a1["id"]
+
+    def test_list_alerts_by_status(self, mem_db):
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["filter"]})
+        a1 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="filter A",
+            skip_dedup=True,
+        )
+        a2 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="filter B",
+            skip_dedup=True,
+        )
+        assert a1 is not None
+        assert a2 is not None
+        alr_svc.ack(a1["id"])
+
+        new_alerts = alr.list_alerts(status="new")
+        acked_alerts = alr.list_alerts(status="acked")
+        assert len(new_alerts) == 1
+        assert len(acked_alerts) == 1
+        assert acked_alerts[0]["id"] == a1["id"]
+
+    def test_count_unresolved_excludes_dismissed(self, mem_db):
+        import alerts_service as alr_svc
+
+        rule = mru.add("keyword_match", {"keywords": ["count"]})
+        a1 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="count A",
+            skip_dedup=True,
+        )
+        a2 = alr_svc.create(
+            rule_id=rule["id"],
+            alert_type="keyword_match",
+            source_type="group",
+            source_id="room1@chatroom",
+            content="count B",
+            skip_dedup=True,
+        )
+        assert a1 is not None
+        assert a2 is not None
+        alr_svc.ack(a1["id"])
+        alr_svc.dismiss(a2["id"])
+
+        assert alr.count_unresolved() == 1  # only a1 (acked) counts

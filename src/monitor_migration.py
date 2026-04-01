@@ -11,6 +11,7 @@ touching WeChat's SQLCipher databases.
 Schema history:
   v1 - monitor_rules table
   v2 - alerts + checkpoints tables (M2-2 polling watcher)
+  v3 - status + severity columns on alerts (M2-3)
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from wechat_keys import DATA_DIR
 # ──────────────────────────────────────────────────────────────
 # Schema version ───────────────────────────────────────────────
 # Bump this whenever a migration is added.
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 
 # ──────────────────────────────────────────────────────────────
@@ -184,6 +185,8 @@ def migrate(version: int | None = None) -> None:
                 _apply_v1(conn)
             elif v == 2:
                 _apply_v2(conn)
+            elif v == 3:
+                _apply_v3(conn)
 
         conn.execute(
             "INSERT INTO _schema_version (version) VALUES (?);",
@@ -200,6 +203,20 @@ def _apply_v2(conn: sqlite3.Connection) -> None:
     """M2-2: alerts + checkpoints tables for the polling watcher loop."""
     conn.executescript(_ALERTS_SCHEMA)
     conn.executescript(_CHECKPOINTS_SCHEMA)
+
+
+def _apply_v3(conn: sqlite3.Connection) -> None:
+    """M2-3: Add status and severity columns to alerts table."""
+    # Add status column (new/acked/dismissed), default 'new'
+    try:
+        conn.execute("ALTER TABLE alerts ADD COLUMN status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new', 'acked', 'dismissed'));")
+    except Exception:
+        pass  # column may already exist if migration already ran partially
+    # Add severity column (low/medium/high/critical), default 'medium'
+    try:
+        conn.execute("ALTER TABLE alerts ADD COLUMN severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low', 'medium', 'high', 'critical'));")
+    except Exception:
+        pass
 
 
 # ──────────────────────────────────────────────────────────────

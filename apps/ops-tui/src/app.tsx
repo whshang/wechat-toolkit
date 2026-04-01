@@ -11,6 +11,7 @@ import { MonitorScreen } from './screens/monitor-screen.js';
 import { ReplyQueueScreen } from './screens/reply-queue-screen.js';
 import { SetupScreen, type ConfirmAction, type SetupDraft, type SetupStep } from './screens/setup-screen.js';
 import { clearSession, loadSession, saveSession } from './storage/session.js';
+import { countUnresolvedAlerts, countAlertsBySeverity } from './storage/alerts.js';
 
 type TabKey = 'chat' | 'inbox' | 'monitor' | 'reply-queue';
 const tabOrder: TabKey[] = ['chat', 'inbox', 'monitor', 'reply-queue'];
@@ -168,6 +169,8 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [restorePrompt, setRestorePrompt] = useState(false);
   const [pendingSession, setPendingSession] = useState<ChatMessage[] | null>(null);
+  const [alertCount, setAlertCount] = useState(0);
+  const [alertBadge, setAlertBadge] = useState<{critical: number; high: number; medium: number; low: number}>({ critical: 0, high: 0, medium: 0, low: 0 });
 
   useEffect(() => {
     void (async () => {
@@ -224,7 +227,27 @@ export function App() {
     })();
   }, []);
 
-  // Auto-save session when messages change (skip initial empty/restore-prompt state)
+  // Poll alert counts periodically for the tab bar badge
+  useEffect(() => {
+    function refresh() {
+      try {
+        const total = countUnresolvedAlerts();
+        const bySev = countAlertsBySeverity();
+        setAlertCount(total);
+        setAlertBadge({
+          critical: bySev.critical ?? 0,
+          high: bySev.high ?? 0,
+          medium: bySev.medium ?? 0,
+          low: bySev.low ?? 0,
+        });
+      } catch {
+        // Silently ignore — metadata.db may not exist or schema may lag
+      }
+    }
+    refresh();
+    const timer = setInterval(refresh, 30000); // refresh every 30s
+    return () => clearInterval(timer);
+  }, []);
   useEffect(() => {
     if (messages.length > 0 && !restorePrompt) {
       void saveSession(messages);
@@ -434,6 +457,18 @@ export function App() {
     [activeTab],
   );
 
+  function renderInboxNavLabel(): string {
+    if (alertCount === 0) return '2 inbox';
+    // Build a compact badge like "2 inbox [3!]" where ! indicates critical
+    const parts = ['2 inbox'];
+    const badges: string[] = [];
+    if (alertBadge.critical > 0) badges.push(`${alertBadge.critical}!`);
+    if (alertBadge.high > 0) badges.push(`${alertBadge.high}`);
+    if (badges.length === 0 && alertCount > 0) badges.push(`${alertCount}`);
+    if (badges.length > 0) parts.push(`[${badges.join(',')}]`);
+    return parts.join(' ');
+  }
+
   return (
     <Box flexDirection="column" padding={1}>
       <Box borderStyle="round" borderColor="blue" paddingX={1} paddingY={0} justifyContent="space-between">
@@ -459,11 +494,16 @@ export function App() {
       ) : (
         <>
           <Box marginTop={1} gap={2}>
-            {nav.map((item) => (
-              <Text key={item.key} color={item.active ? 'cyan' : 'gray'}>
-                {item.active ? `[${item.label}]` : item.label}
-              </Text>
-            ))}
+            {tabOrder.map((tab, idx) => {
+              const isActive = tab === activeTab;
+              const label = tab === 'inbox' ? renderInboxNavLabel() : `${idx + 1} ${tab}`;
+              const color = isActive ? 'cyan' : (tab === 'inbox' && alertCount > 0 ? 'yellow' : 'gray');
+              return (
+                <Text key={tab} color={color}>
+                  {isActive ? `[${label}]` : label}
+                </Text>
+              );
+            })}
           </Box>
 
           <Box marginTop={1} flexDirection="column">

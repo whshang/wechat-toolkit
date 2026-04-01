@@ -13,3 +13,9 @@ export const healthCheckPath = path.join(
   'scripts',
   'health_check.sh',
 );
+
+/** Path to the metadata.db used by the Python watcher/alerts services. */
+export function metadataDbPath(): string {
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? '~';
+  return path.join(home, '.wechat-toolkit', 'metadata.db');
+}

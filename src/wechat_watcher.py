@@ -233,7 +233,7 @@ def poll_single_chatroom(
                 continue
 
             dk = _dedupe_key(rule["id"], msg)
-            create_alert(
+            result = create_alert(
                 rule_id=rule["id"],
                 alert_type=rule["type"],
                 source_type="group",
@@ -245,8 +245,9 @@ def poll_single_chatroom(
                 msg_create_time=msg.get("time", ""),
                 dedupe_key=dk,
             )
-            mru.increment_match_count(rule["id"], triggered_at=msg.get("time", ""))
-            alert_count += 1
+            if result is not None:
+                mru.increment_match_count(rule["id"], triggered_at=msg.get("time", ""))
+                alert_count += 1
             logger.debug(
                 "[%s] rule %d (%s) matched: %s",
                 chatroom_name, rule["id"], rule["type"], msg.get("content", "")[:60],
