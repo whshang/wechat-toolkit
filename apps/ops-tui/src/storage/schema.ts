@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS _meta (
 CREATE TABLE IF NOT EXISTS monitor_rules (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  type TEXT NOT NULL CHECK(type IN ('keyword','sender','group','moments_topic','no_reply','repeated_question')),
+  type TEXT NOT NULL CHECK(type IN ('keyword_match','sender_match','group_match','moments_topic','no_reply_timeout','repeated_question')),
   pattern TEXT NOT NULL,
   scope TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
