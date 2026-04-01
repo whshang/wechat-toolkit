@@ -8,7 +8,7 @@ import os, sys, json
 from wechat_keys import ensure_keys
 from wechat_query import (
     find_group, list_groups, get_messages, get_recent_sessions,
-    resolve_contacts, search_messages, MSG_DEFAULT_LIMIT,
+    resolve_contacts, search_messages, MSG_DEFAULT_LIMIT, SEARCH_DEFAULT_DAYS,
 )
 from wechat_config import (
     load_config, save_config, add_important_group, export_digest,
@@ -33,7 +33,7 @@ def print_usage():
   groups                    列出所有群
   groups search <关键词>    搜索群
   msg <群名> [天数] [--limit N]  查看群消息（默认7天，默认2000条）
-  search <关键词>           搜索消息
+  search <关键词> [天数] [--limit N]  搜索消息（默认7天，默认30条）
   digest [天数]             重要群简报
   important list            查看重要群列表
   important add <群名> [优先级] [天数]  添加重要群
@@ -164,10 +164,34 @@ def main():
 
     elif cmd == "search":
         if len(args) < 2:
-            print("用法: wechat search <关键词>")
+            print("用法: wechat search <关键词> [天数] [--limit N]")
             return
-        for line in search_messages(cache, args[1]):
-            print(line)
+        keyword = args[1].strip()
+        if not keyword:
+            print("搜索关键词不能为空")
+            return
+
+        days = SEARCH_DEFAULT_DAYS
+        limit = 30
+        i = 2
+        while i < len(args):
+            if args[i] == "--limit" and i + 1 < len(args):
+                limit = int(args[i + 1])
+                i += 2
+            else:
+                days = int(args[i])
+                i += 1
+
+        contacts = resolve_contacts(cache)
+        results = search_messages(cache, keyword, days=days, contacts=contacts, limit=limit)
+        if not results:
+            print(f"最近{days}天未找到包含 '{keyword}' 的消息")
+            return
+
+        print(f"=== 消息搜索: '{keyword}'（最近{days}天，{len(results)}条）===")
+        for item in results:
+            sender = f"【{item['sender']}】" if item["sender"] else ""
+            print(f"[{item['time']}] {sender}{item['content']}")
 
     elif cmd == "sns":
         _handle_sns(args[1:], cache)

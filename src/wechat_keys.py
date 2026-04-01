@@ -22,15 +22,24 @@ SQLCIPHER = next((p for p in _BREW_PATHS if os.path.exists(p)), "sqlcipher")
 SCAN_BIN = os.path.join(_SRC_DIR, "scan_keys")
 FOUND_KEYS = os.path.join(_SRC_DIR, "found_keys.txt")
 
-# 数据目录：优先 Claude Code skill-data，回退到 ~/.wechat-toolkit/
-_CLAUDE_DATA = os.path.expanduser("~/.claude/skill-data/wechat-db")
+# 数据目录：优先 Claude Code skill-data，兼容旧版 wechat-db，回退到 ~/.wechat-toolkit/
+_CLAUDE_DATA = os.path.expanduser("~/.claude/skill-data/wechat-toolkit")
+_CLAUDE_DATA_LEGACY = os.path.expanduser("~/.claude/skill-data/wechat-db")
 _FALLBACK_DATA = os.path.expanduser("~/.wechat-toolkit")
-DATA_DIR = _CLAUDE_DATA if os.path.exists(os.path.dirname(_CLAUDE_DATA)) else _FALLBACK_DATA
+if os.path.exists(_CLAUDE_DATA):
+    DATA_DIR = _CLAUDE_DATA
+elif os.path.exists(_CLAUDE_DATA_LEGACY):
+    DATA_DIR = _CLAUDE_DATA_LEGACY
+elif os.path.exists(os.path.dirname(_CLAUDE_DATA)):
+    DATA_DIR = _CLAUDE_DATA
+else:
+    DATA_DIR = _FALLBACK_DATA
 
 KEYS_CACHE = os.path.join(DATA_DIR, "keys_cache.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 TABLE_MAP_CACHE = os.path.join(DATA_DIR, "table_map_cache.json")
 LOG_FILE = os.path.join(DATA_DIR, "wechat-db.log")
+SCAN_LOG = os.path.join(DATA_DIR, "scan_keys.log")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -61,20 +70,28 @@ def sanitize_sql_input(value: str) -> str:
 # ─── WXID 检测 ───────────────────────────────────────────────
 
 def detect_wxid() -> str:
-    """自动检测最近使用的 wxid 目录"""
+    """Auto-detect the most recent account directory with db_storage."""
     base = os.path.expanduser(
         "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
     )
     if not os.path.exists(base):
         return ""
-    wxid_dirs = [d for d in os.listdir(base)
-                 if d.startswith("wxid_") and os.path.isdir(os.path.join(base, d))]
-    if not wxid_dirs:
+
+    account_dirs = []
+    for entry in os.listdir(base):
+        entry_path = os.path.join(base, entry)
+        db_storage = os.path.join(entry_path, "db_storage")
+        if os.path.isdir(entry_path) and os.path.isdir(db_storage):
+            account_dirs.append(entry)
+
+    if not account_dirs:
         return ""
-    wxid_dirs.sort(
-        key=lambda d: os.path.getmtime(os.path.join(base, d)), reverse=True
+
+    account_dirs.sort(
+        key=lambda d: os.path.getmtime(os.path.join(base, d, "db_storage")),
+        reverse=True
     )
-    return wxid_dirs[0]
+    return account_dirs[0]
 
 
 def get_wxid() -> str:
@@ -176,15 +193,44 @@ def extract_keys() -> list:
     if not os.path.exists(SCAN_BIN):
         logger.error(f"scan_keys 不存在: {SCAN_BIN}，请先运行 install.sh 编译")
         return []
+    db_base = get_db_base()
+    if not db_base:
+        return []
     pid = subprocess.run(["pgrep", "-x", "WeChat"], capture_output=True, text=True)
     pids = pid.stdout.strip().split("\n")
     if not pids or not pids[0]:
         logger.error("微信未运行")
         return []
-    r = subprocess.run([SCAN_BIN, pids[0]], capture_output=True, text=True, timeout=120)
+
+    if os.path.exists(FOUND_KEYS):
+        os.remove(FOUND_KEYS)
+
+    r = subprocess.run(
+        [SCAN_BIN, pids[0], db_base],
+        capture_output=True, text=True, timeout=120
+    )
+
+    with open(SCAN_LOG, "w", encoding="utf-8") as f:
+        f.write("=== stdout ===\n")
+        f.write(r.stdout)
+        f.write("\n=== stderr ===\n")
+        f.write(r.stderr)
+
+    if r.returncode != 0:
+        stderr = r.stderr.strip() or r.stdout.strip() or "未知错误"
+        logger.error(f"scan_keys 执行失败（exit {r.returncode}）: {stderr}")
+        logger.error(f"详细日志见: {SCAN_LOG}")
+        return []
+
     if os.path.exists(FOUND_KEYS):
         with open(FOUND_KEYS) as f:
-            return [l.strip() for l in f if l.strip()]
+            keys = [l.strip() for l in f if l.strip()]
+        if keys:
+            logger.info(f"scan_keys 找到 {len(keys)} 个候选密钥")
+            return keys
+
+    logger.error("scan_keys 已完成，但未找到任何候选密钥")
+    logger.error(f"详细日志见: {SCAN_LOG}")
     return []
 
 
@@ -241,9 +287,13 @@ def ensure_keys() -> dict:
 
     keys = extract_keys()
     if not keys:
-        logger.error("提取密钥失败，请确保微信已登录")
+        logger.error("提取密钥失败：未找到可验证候选密钥")
         return {}
     cache = match_all_keys(keys)
+    if not cache:
+        logger.error("找到了候选密钥，但没有任何数据库通过验证")
+        logger.error(f"详细日志见: {SCAN_LOG}")
+        return {}
     logger.info(f"密钥刷新完成，匹配 {len(cache)} 个数据库")
     return cache
 

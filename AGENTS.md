@@ -1,7 +1,7 @@
 # WeChat Toolkit - AI Agent Instructions
 
 > 本文件为 AI 编码助手提供微信数据查询工具的使用指引。
-> 兼容 Claude Code、Codex、OpenClaw 等平台。
+> 项目默认面向 Claude Code 的统一 skill：`skills/wechat-toolkit/`。
 
 ## 可用工具
 
@@ -15,7 +15,7 @@ wechat groups              # 所有群列表
 wechat groups search "关键词" # 搜索群
 wechat msg "群名" 7        # 查看群最近7天消息（模糊匹配群名）
 wechat msg "群名" 30 --limit 5000  # 大群查询
-wechat search "关键词"     # 全库消息搜索
+wechat search "关键词" 7 --limit 50  # 全库消息搜索
 wechat digest              # 重要群消息摘要
 wechat important list      # 查看重要群列表
 wechat important add "群名" high 7  # 添加重要群
@@ -78,14 +78,12 @@ wechat config show-wxid    # 查看当前 wxid
 
 | 错误 | 解决方案 |
 |------|---------|
-| `task_for_pid 失败` | `killall WeChat; sleep 2; codesign --force --deep --sign - /Applications/微信.app; open /Applications/微信.app` |
+| `task_for_pid 失败` | `killall WeChat; sleep 2; WECHAT_APP=/Applications/WeChat.app; [ -d /Applications/微信.app ] && WECHAT_APP=/Applications/微信.app; codesign --force --deep --sign - "$WECHAT_APP"; open "$WECHAT_APP"` |
 | `密钥提取失败` | 确保微信已登录 + 打开聊天窗口 + `sudo DevToolsSecurity -enable` |
 | `database is locked` | 自动重试3次，通常无需干预 |
 | 密钥缓存失效 | `wechat keys` 重新提取 |
 
 ## 详细文档
 
-更多细节参见 `skills/` 目录下的技能文档：
-- `skills/wechat-db/SKILL.md` — 群消息查询完整指南
-- `skills/wechat-sns/SKILL.md` — 朋友圈查询完整指南
-- `skills/wechat-report/SKILL.md` — HTML 报告生成指南
+更多细节参见统一技能文档：
+- `skills/wechat-toolkit/SKILL.md` — 群消息、朋友圈、HTML 报告、排障统一指南

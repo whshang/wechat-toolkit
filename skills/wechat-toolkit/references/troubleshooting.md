@@ -11,8 +11,9 @@
 **解决**：
 ```bash
 killall WeChat; sleep 2
-codesign --force --deep --sign - /Applications/微信.app
-open /Applications/微信.app
+WECHAT_APP=/Applications/WeChat.app; [ -d /Applications/微信.app ] && WECHAT_APP=/Applications/微信.app
+codesign --force --deep --sign - "$WECHAT_APP"
+open "$WECHAT_APP"
 # 等待登录完成后重试
 ```
 

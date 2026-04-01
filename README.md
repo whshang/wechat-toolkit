@@ -1,8 +1,12 @@
 # WeChat Toolkit
 
-macOS 微信数据查询工具包 — 群消息查询、朋友圈浏览、HTML 报告生成。
+macOS 微信数据查询工具包，提供：
+- 群消息查询与总结
+- 朋友圈浏览、分析与导出
+- HTML 报告生成
+- keys / config / health check / 排障
 
-搭配 AI 编码助手（Claude Code / Codex / OpenClaw）使用，可实现智能总结和分析。
+项目当前默认面向 Claude Code 发布和安装，统一使用单一 skill：`wechat-toolkit`。
 
 ## 功能一览
 
@@ -10,7 +14,7 @@ macOS 微信数据查询工具包 — 群消息查询、朋友圈浏览、HTML �
 |------|------|------|
 | 查看最近会话 | `wechat recent` | 最近 20 个会话 |
 | 群消息查询 | `wechat msg "群名" 7` | 查看群最近 7 天消息 |
-| 消息搜索 | `wechat search "关键词"` | 全库关键词搜索 |
+| 消息搜索 | `wechat search "关键词" 7 --limit 50` | 全库关键词搜索 |
 | 重要群简报 | `wechat digest` | 所有重要群消息摘要 |
 | 朋友圈浏览 | `wechat sns 1 --all` | 今天全部朋友圈动态 |
 | 朋友圈搜索 | `wechat sns search "AI"` | 搜索朋友圈文案 |
@@ -30,7 +34,7 @@ macOS 微信数据查询工具包 — 群消息查询、朋友圈浏览、HTML �
 
 ```bash
 # 1. 克隆项目
-git clone https://github.com/你的用户名/wechat-toolkit.git
+git clone https://github.com/whshang/wechat-toolkit.git
 cd wechat-toolkit
 
 # 2. 一键安装
@@ -41,15 +45,16 @@ cd wechat-toolkit
 - 安装 sqlcipher（通过 Homebrew）
 - 编译内存扫描工具 scan_keys
 - 创建全局命令 `~/bin/wechat`
-- 安装 Claude Code Skills（如果检测到 Claude Code）
+- 默认安装统一版 Claude Code Skill 到 `~/.claude/skills/wechat-toolkit/`
 
 ## 首次使用
 
 ```bash
 # 1. 对微信重签名（每次微信更新后需要做一次）
 killall WeChat; sleep 2
-codesign --force --deep --sign - /Applications/微信.app
-open /Applications/微信.app
+WECHAT_APP=/Applications/WeChat.app; [ -d /Applications/微信.app ] && WECHAT_APP=/Applications/微信.app
+codesign --force --deep --sign - "$WECHAT_APP"
+open "$WECHAT_APP"
 
 # 2. 启用 DevToolsSecurity（只需一次）
 sudo DevToolsSecurity -enable
@@ -94,61 +99,59 @@ wechat sns 1 --all      # 今天朋友圈
 - 密钥仅缓存在本机（`~/.wechat-toolkit/keys_cache.json`）
 - 用户输入已做 SQL 注入防护
 
-## AI 平台集成
+## Claude Code Skill
 
-本项目包含三个 AI 技能，安装脚本会自动检测已安装的平台并配置：
+项目现在维护单一统一 Skill：`wechat-toolkit`。
 
-| 技能 | 触发方式 | 功能 |
-|------|---------|------|
-| **wechat-db** | "查微信群"、"总结群聊"、"群消息" | 群消息查询和 AI 摘要 |
-| **wechat-sns** | "看朋友圈"、"朋友圈分析"、"朋友圈报告" | 朋友圈浏览、分析、HTML 报告 |
-| **wechat-report** | "生成报告"、"做成HTML"、"网页版" | 群聊 HTML 可视化报告 |
+它覆盖：
+- 群消息查询与总结
+- 朋友圈浏览、分析与导出
+- HTML 报告生成
+- keys / config / health check / 排障
 
-### 平台兼容性
+### 默认安装位置
 
-| 平台 | 自动安装 | 说明 |
-|------|---------|------|
-| **Claude Code** | ✅ | Skills 复制到 `~/.claude/skills/`，开箱即用 |
-| **Codex (OpenAI)** | ✅ | Skills 复制到 `~/.codex/skills/`，格式完全兼容 |
-| **OpenClaw** | ⚠️ 半自动 | 参考文档复制到 `~/.openclaw/wechat-toolkit/`，需手动配置 agent |
-| **其他平台** | 📄 | 参考 `AGENTS.md`（通用 AI 指令文件） |
+安装脚本默认将统一 Skill 安装到，并自动备份旧版 `wechat-db / wechat-sns / wechat-report`：
+
+```bash
+~/.claude/skills/wechat-toolkit/
+```
 
 ### Claude Code 手动安装
 
 ```bash
-cp -r skills/wechat-db ~/.claude/skills/
-cp -r skills/wechat-sns ~/.claude/skills/
-cp -r skills/wechat-report ~/.claude/skills/
-cp templates/group-summary.html ~/.claude/skills/wechat-report/templates/
+mkdir -p ~/.claude/skills
+cp -R skills/wechat-toolkit ~/.claude/skills/
 ```
 
-### Codex 手动安装
+### 其他平台
+
+如果需要接入其他 AI 平台，可手动复制统一 Skill 目录：
 
 ```bash
-cp -r skills/wechat-db ~/.codex/skills/
-cp -r skills/wechat-sns ~/.codex/skills/
-cp -r skills/wechat-report ~/.codex/skills/
-cp templates/group-summary.html ~/.codex/skills/wechat-report/templates/
+cp -R skills/wechat-toolkit <你的技能目录>/
 ```
 
-### OpenClaw 配置
+项目根目录的 `AGENTS.md` 也提供了通用使用规则。
 
-OpenClaw 使用 JSON 配置，需手动将 `wechat` 添加到 agent 的工具白名单：
+## Skill 目录结构
 
-```json
-// ~/.openclaw/openclaw.json → agents.list[] 中找到你的 agent，添加：
-{
-  "tools": {
-    "allow": ["exec", "read", "write", "edit", "glob", "grep"]
-  }
-}
+统一 Skill 目录如下：
+
+```text
+skills/wechat-toolkit/
+├── SKILL.md
+├── references/
+├── examples/
+├── scripts/
+└── templates/
 ```
 
-然后在 OpenClaw 对话中，可以直接调用 `wechat` 命令。技能文档在 `~/.openclaw/wechat-toolkit/skills/` 供 AI 参考。
-
-### 其他 AI 平台
-
-项目根目录的 `AGENTS.md` 是一份通用的 AI 指令文件，包含所有命令说明和使用规则。大多数 AI 编码助手都能读取项目根目录的 Markdown 文件作为上下文。
+其中：
+- `references/` 保存 schema、报告规范和故障排除说明
+- `examples/` 保存摘要、时间线和报告样例
+- `scripts/health_check.sh` 用于健康检查
+- `templates/group-summary.html` 用于群聊 HTML 报告
 
 ## 常见问题
 
@@ -156,8 +159,9 @@ OpenClaw 使用 JSON 配置，需手动将 `wechat` 添加到 agent 的工具白
 微信更新后签名变化，需要重签名：
 ```bash
 killall WeChat; sleep 2
-codesign --force --deep --sign - /Applications/微信.app
-open /Applications/微信.app
+WECHAT_APP=/Applications/WeChat.app; [ -d /Applications/微信.app ] && WECHAT_APP=/Applications/微信.app
+codesign --force --deep --sign - "$WECHAT_APP"
+open "$WECHAT_APP"
 ```
 
 ### Q: `密钥提取失败`
@@ -192,12 +196,8 @@ wechat-toolkit/
 │   ├── wechat_sns.py       # 朋友圈查询
 │   ├── scan_keys.c         # 内存密钥扫描（C/Mach API）
 │   └── entitlements.plist  # 代码签名权限
-├── templates/
-│   └── group-summary.html  # HTML 报告模板
 └── skills/                 # Claude Code Skills
-    ├── wechat-db/          # 群消息技能
-    ├── wechat-sns/         # 朋友圈技能
-    └── wechat-report/      # HTML 报告技能
+    └── wechat-toolkit/     # 统一 Skill（群消息 / 朋友圈 / 报告 / 排障）
 ```
 
 ## 致谢
