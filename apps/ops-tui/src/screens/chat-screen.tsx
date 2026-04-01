@@ -11,6 +11,8 @@ export type ChatMessage = {
   content: string;
   /** Optional unique identifier for React key stabilization; falls back to index-based key when absent. */
   id?: string;
+  /** Flag indicating this message is the active streaming placeholder. */
+  isStreaming?: boolean;
 };
 
 type ChatScreenProps = {
@@ -29,12 +31,30 @@ const roleColor: Record<ChatMessage['role'], string> = {
   system: 'yellow',
 };
 
+/**
+ * Truncate overly long messages for display in the TUI.
+ * Shows the full message for the last 3 messages, truncates older ones.
+ */
+function renderMessageContent(message: ChatMessage, shouldTruncate: boolean): string {
+  if (!shouldTruncate) return message.content;
+  // Show first 300 chars + indicator for older messages
+  if (message.content.length > 300) {
+    return message.content.slice(0, 300) + '\n... (truncated)';
+  }
+  return message.content;
+}
+
 export function ChatScreen(props: ChatScreenProps) {
   const isConfigured = props.config !== null;
   const modelName = props.config?.model ?? '—';
   const endpoint = props.config?.baseUrl ?? '—';
   const maskedKey = props.config ? maskSecret(props.config.apiKey) : '—';
   const compat = props.config?.apiCompatibility ?? '—';
+
+  // Find the most recent streaming message
+  const streamingMsg = [...props.messages].reverse().find((m) => m.isStreaming) ?? undefined;
+  // Find messages that are not streaming
+  const stableMessages = props.messages.filter((m) => !m.isStreaming);
 
   return (
     <Box flexDirection="column" gap={1}>
@@ -78,17 +98,30 @@ export function ChatScreen(props: ChatScreenProps) {
 
       {/* Messages Area */}
       <Box borderStyle="round" borderColor="gray" flexDirection="column" paddingX={1} paddingY={0} minHeight={18}>
-        {props.messages.length === 0 ? (
+        {stableMessages.length === 0 && !streamingMsg ? (
           <Text color="gray">No messages yet. Try: summarize the AI group today.</Text>
         ) : (
-          props.messages.slice(-10).map((message, index) => (
-            <Box key={message.id ?? `${message.role}-${index}`} flexDirection="column" marginBottom={1}>
-              <Text color={roleColor[message.role]} bold>
-                {message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Copilot' : 'System'}
-              </Text>
-              <Text wrap="wrap">{message.content}</Text>
-            </Box>
-          ))
+          <>
+            {/* Stable messages - show last 10 */}
+            {stableMessages.slice(-10).map((message, index) => {
+              const isRecent = index >= stableMessages.length - 3;
+              return (
+                <Box key={message.id ?? `${message.role}-${index}`} flexDirection="column" marginBottom={1}>
+                  <Text color={roleColor[message.role]} bold>
+                    {message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Copilot' : 'System'}
+                  </Text>
+                  <Text wrap="wrap">{renderMessageContent(message, !isRecent)}</Text>
+                </Box>
+              );
+            })}
+            {/* Streaming message - shown at the bottom while streaming */}
+            {streamingMsg && (
+              <Box flexDirection="column" marginBottom={1}>
+                <Text color="green" bold>Copilot<Text color="green"> (streaming...)</Text></Text>
+                <Text wrap="wrap">{renderMessageContent(streamingMsg, false)}</Text>
+              </Box>
+            )}
+          </>
         )}
       </Box>
 

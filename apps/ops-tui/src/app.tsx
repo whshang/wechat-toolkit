@@ -10,8 +10,9 @@ import { InboxScreen } from './screens/inbox-screen.js';
 import { MonitorScreen } from './screens/monitor-screen.js';
 import { ReplyQueueScreen } from './screens/reply-queue-screen.js';
 import { SetupScreen, type ConfirmAction, type SetupDraft, type SetupStep } from './screens/setup-screen.js';
-import { clearSession, loadSession, saveSession } from './storage/session.js';
+import { clearSession, loadSession, saveSession, getActiveSessionId, resetSessionId } from './storage/session.js';
 import { countUnresolvedAlerts, countAlertsBySeverity } from './storage/alerts.js';
+import { saveMessages as saveMessagesDb, loadMessages as loadMessagesDb } from './storage/messages.js';
 
 type TabKey = 'chat' | 'inbox' | 'monitor' | 'reply-queue';
 const tabOrder: TabKey[] = ['chat', 'inbox', 'monitor', 'reply-queue'];
@@ -172,6 +173,70 @@ export function App() {
   const [alertCount, setAlertCount] = useState(0);
   const [alertBadge, setAlertBadge] = useState<{critical: number; high: number; medium: number; low: number}>({ critical: 0, high: 0, medium: 0, low: 0 });
 
+  /** Convert SDK internal messages to ChatMessage format for display. */
+  function sdkMessagesToDisplayMessages(sdkMessages: any[]): ChatMessage[] {
+    const result: ChatMessage[] = [];
+    for (const msg of sdkMessages) {
+      // Assistant message — extract text content
+      if (msg.type === 'assistant') {
+        let text = '';
+        if (msg.message && msg.message.content) {
+          const content = Array.isArray(msg.message.content)
+            ? msg.message.content as any[]
+            : [msg.message.content];
+          for (const block of content) {
+            if (typeof block === 'string') text += block;
+            else if (block?.type === 'text') text += block.text || '';
+          }
+        }
+        if (text.trim()) {
+          result.push({
+            role: 'assistant',
+            content: text.trim(),
+            id: msg.uuid ?? undefined,
+          });
+        }
+      }
+      // User message
+      else if (msg.type === 'user') {
+        let content = '';
+        if (msg.message?.content) {
+          if (Array.isArray(msg.message.content)) {
+            for (const block of msg.message.content) {
+              if (block?.type === 'text') content += block.text || '';
+              else if (typeof block === 'string') content += block;
+            }
+          } else if (typeof msg.message.content === 'string') {
+            content = msg.message.content;
+          }
+        }
+        if (content.trim()) {
+          result.push({ role: 'user', content: content.trim(), id: msg.uuid ?? undefined });
+        }
+      }
+      // System message (informational)
+      else if (msg.type === 'system' && msg.subtype === 'informational') {
+        result.push({
+          role: 'system',
+          content: msg.content || '',
+          id: msg.uuid ?? undefined,
+        });
+      }
+    }
+    return result;
+  }
+
+  /** Restore messages from the agent's conversation history. */
+  function restoreAgentMessages(): ChatMessage[] {
+    if (!agentRef.current) return [];
+    try {
+      const agentMessages = agentRef.current.getMessages();
+      return sdkMessagesToDisplayMessages(agentMessages as any[]);
+    } catch {
+      return [];
+    }
+  }
+
   useEffect(() => {
     void (async () => {
       const [loaded, session] = await Promise.all([loadAppConfig(), loadSession()]);
@@ -189,6 +254,17 @@ export function App() {
           setConfig(loaded);
           agentRef.current = createWechatOpsAgent(loaded);
           setSetupMode(false);
+          // Try to restore from SQLite for continuity with the agent
+          try {
+            const sessionId = getActiveSessionId();
+            const dbMessages = loadMessagesDb(sessionId);
+            if (dbMessages.length > 0) {
+              // Restore display messages from SQLite if they differ from JSON cache
+              setMessages([...dbMessages]);
+            }
+          } catch {
+            // Ignore SQLite errors — rely on JSON session
+          }
         }
         setStatus(loaded ? 'Restore previous session?' : 'Setup required');
         return;
@@ -205,6 +281,25 @@ export function App() {
         setConfig(loaded);
         agentRef.current = createWechatOpsAgent(loaded);
         setSetupMode(false);
+        // Check for existing SQLite messages from previous session
+        try {
+          const sessionId = getActiveSessionId();
+          const existing = loadMessagesDb(sessionId);
+          if (existing.length > 0) {
+            setPendingSession(existing);
+            setRestorePrompt(true);
+            setMessages([
+              {
+                role: 'system',
+                content: `Previous session found (${existing.length} messages in local database). Type "restore" to resume, or "new" to start fresh.`,
+              },
+            ]);
+            setStatus('Previous session available');
+            return;
+          }
+        } catch {
+          // Ignore SQLite errors
+        }
         setStatus('Anthropic agent ready');
         setMessages((prev) => [
           ...prev,
@@ -248,6 +343,8 @@ export function App() {
     const timer = setInterval(refresh, 30000); // refresh every 30s
     return () => clearInterval(timer);
   }, []);
+
+  // Persist messages to both SQLite and JSON on change
   useEffect(() => {
     if (messages.length > 0 && !restorePrompt) {
       void saveSession(messages);
@@ -388,6 +485,8 @@ export function App() {
       setRestorePrompt(false);
       setPendingSession(null);
       await clearSession();
+      // Start a new session ID
+      resetSessionId();
       if (!config) {
         setSetupMode(true);
         setSetupStep('baseUrl');
@@ -396,6 +495,8 @@ export function App() {
         setMessages([{ role: 'system', content: 'Starting fresh. Complete setup to begin.' }]);
         setStatus('Setup required');
       } else {
+        // Re-create the agent to clear its internal history
+        agentRef.current = createWechatOpsAgent(config);
         setMessages([
           {
             role: 'system',
@@ -412,6 +513,10 @@ export function App() {
     if (prompt === '/clear') {
       setMessages([{ role: 'system', content: 'Chat cleared. Session history wiped.' }]);
       await clearSession();
+      // Reset agent history
+      if (agentRef.current) {
+        agentRef.current.clear();
+      }
       setStatus('Chat cleared');
       isSubmittingRef.current = false;
       return;
@@ -419,6 +524,15 @@ export function App() {
 
     setBusy(true);
     setMessages((prev) => [...prev, { role: 'user', content: prompt }]);
+
+    // Add streaming placeholder for assistant response
+    const streamingId = `stream-${Date.now()}`;
+    const streamingMsg: ChatMessage = {
+      role: 'assistant',
+      content: '',
+      id: streamingId,
+      isStreaming: true,
+    };
 
     try {
       if (prompt.startsWith('/') || !config || !agentRef.current) {
@@ -436,12 +550,71 @@ export function App() {
         return;
       }
 
+      // Add streaming placeholder to display
+      setMessages((prev) => [...prev, streamingMsg]);
+
       setStatus('Querying local WeChat tools...');
-      const result = await agentRef.current.prompt(prompt);
-      const assistantMsg: ChatMessage = { role: 'assistant', content: result.text.trim() || '(empty response)' };
+
+      // Use streaming query for real-time output
+      let fullText = '';
+      let numTurns = 0;
+      const startTime = Date.now();
+
+      for await (const event of agentRef.current.query(prompt)) {
+        if (event.type === 'assistant') {
+          // Extract text from assistant message
+          let textBlock = '';
+          const content = event.message?.content;
+          if (typeof content === 'string') {
+            textBlock = content;
+          } else if (Array.isArray(content)) {
+            for (const block of content) {
+              if (typeof block === 'string') textBlock += block;
+              else if (block?.type === 'text') textBlock += block.text || '';
+            }
+          }
+
+          if (textBlock) {
+            fullText = textBlock.trim();
+            // Update streaming message with accumulated content
+            setMessages((prev) => {
+              const updated = prev.map((m) =>
+                m.id === streamingId ? { ...m, content: fullText } : m
+              );
+              return deduplicateMessages(updated);
+            });
+          }
+        } else if (event.type === 'user') {
+          numTurns++;
+        }
+
+        // Periodically persist to SQLite (every ~2 turns or substantial change)
+        if (fullText.length > 0 && numTurns % 2 === 0) {
+          const sessionId = getActiveSessionId();
+          try {
+            const currentMessages = [
+              { role: 'user' as const, content: prompt },
+              { role: 'assistant' as const, content: fullText },
+            ];
+            saveMessagesDb(sessionId, [...loadMessagesDb(sessionId), ...currentMessages]);
+          } catch {
+            // Ignore SQLite errors during streaming
+          }
+        }
+      }
+
+      const assistantMsg: ChatMessage = {
+        role: 'assistant',
+        content: fullText.trim() || '(empty response)',
+        id: undefined, // Use standard message id after streaming completes
+      };
+
       setMessages((prev) => deduplicateMessages([...prev, assistantMsg]));
-      setStatus(`Done in ${(result.duration_ms / 1000).toFixed(1)}s · ${result.num_turns} turns`);
+      const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+      setStatus(`Done in ${duration}s · ${numTurns} turns`);
     } catch (error) {
+      // Remove streaming placeholder on error
+      setMessages((prev) => prev.filter((m) => !m.isStreaming));
       const formattedMessage = formatAgentError(error);
       setMessages((prev) => deduplicateMessages([...prev, { role: 'system', content: formattedMessage }]));
       const errorRaw = error instanceof Error ? error.message : String(error);
