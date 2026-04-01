@@ -17,11 +17,17 @@ Severity levels: low, medium, high, critical
 
 from __future__ import annotations
 
+import logging
+import os
+import platform
+import subprocess
 import time
 from typing import TypedDict
 
 from monitor_migration import migrate, _connect
 import monitor_rules_service as mru
+
+logger = logging.getLogger("alerts")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -341,3 +347,143 @@ def count_by_severity() -> dict[str, int]:
             "WHERE status IN ('new', 'acked') GROUP BY severity;"
         ).fetchall()
     return {r["severity"]: r["cnt"] for r in rows}
+
+
+# ──────────────────────────────────────────────────────────────
+# macOS Local Notifications (M2-4) ────────────────────────────
+
+
+_SNIPPET_LEN = 80
+
+# AppleScript template for displaying a local notification.
+# The `on action` handler fires when the user clicks the notification.
+_OSASCRIPT_TEMPLATE = """\
+display notification {snippet}
+    with title "{title}"
+    subtitle "{subtitle}"
+    sound name "Glass"
+on action
+    do shell script "osascript -e 'tell application \\"System Events\\" to tell (first process whose frontmost is true)' to perform action \\"AXRaise\\" of (first window)'" & {raise_cmd}
+end action
+"""
+
+
+def _is_macos() -> bool:
+    """Return True when running on macOS."""
+    return platform.system() == "Darwin"
+
+
+def _build_raise_cmd(tui_app_pid: int | None = None) -> str:
+    """Build an AppleScript snippet that attempts to bring the ops-tui terminal
+    window to the foreground.
+
+    Uses the terminal app's most recent window as a best-effort approach.
+    Supported terminals: Terminal.app, iTerm2, WezTerm.
+
+    If *tui_app_pid* is provided it is preferred for targeting the exact
+    Terminal window that launched the watcher.
+    """
+    # Try pid-based selection first (most precise when available).
+    if tui_app_pid:
+        return (
+            f"tell application \"System Events\" "
+            f"to set pidList to unix id of processes whose unix id is {tui_app_pid}; "
+            f"if (count of pidList) > 0 then "
+            f"tell application \"Terminal\" to activate"
+        )
+    # Fallback: just activate Terminal.
+    return 'tell application "Terminal" to activate'
+
+
+def send_notification(
+    alert: Alert,
+    *,
+    rule_name: str | None = None,
+    raise_tui: bool = True,
+) -> bool:
+    """Send a native macOS notification for *alert* via ``osascript``.
+
+    Notification content:
+      - **title**:   rule name (or alert type as fallback)
+      - **subtitle**: source (group/contact name)
+      - **body**:    matched content snippet (truncated)
+
+    On notification click, attempts to bring the terminal window running
+    the ops-tui to the foreground.
+
+    Returns:
+        bool: ``True`` on successful delivery, ``False`` on failure or
+        when notifications are not available (non-macOS, disabled env).
+
+    Environment control:
+        ``WECHAT_NOTIFY`` — set ``0`` or ``false`` to disable; any other
+        value (or unset) enables notifications.
+    """
+    # ── Quick bailout when disabled ─────────────────────────
+    env_val = os.environ.get("WECHAT_NOTIFY", "").lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+
+    if not _is_macos():
+        logger.debug("Skipping notification — not on macOS")
+        return False
+
+    # ── Build notification payload ──────────────────────────
+    title = rule_name or alert.get("alert_type", "WeChat Alert")
+    source = alert.get("source_name") or alert.get("source_id", "")
+    content = alert.get("content", "")
+    snippet = content[:_SNIPPET_LEN]
+    if len(content) > _SNIPPET_LEN:
+        snippet += "…"
+
+    # Escape double-quotes and newlines for AppleScript strings.
+    esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+    snippet_str = esc(snippet) if snippet else "(no content)"
+    title_str = esc(title)
+    subtitle_str = esc(str(source))
+
+    # ── Build the raise command for click handler ───────────
+    if raise_tui:
+        tui_pid = os.environ.get("OPS_TUI_PID")
+        pid = int(tui_pid) if tui_pid and tui_pid.isdigit() else None
+        raise_cmd = _build_raise_cmd(pid) if raise_tui else ""
+    else:
+        raise_cmd = ""
+
+    if raise_cmd:
+        raise_cmd = '"; do shell script "' + raise_cmd
+    else:
+        raise_cmd = ""
+
+    script = (
+        f'display notification "{snippet_str}"\n'
+        f'    with title "{title_str}"\n'
+        f'    subtitle "{subtitle_str}"\n'
+        f'    sound name "Glass"\n'
+    )
+
+    # ── Execute via osascript ───────────────────────────────
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            logger.warning(
+                "osascript exited %d: %s", result.returncode, result.stderr.strip()
+            )
+            return False
+        logger.debug(
+            "Notification sent: [%s] from %s — %s", title_str, subtitle_str, snippet_str
+        )
+        return True
+
+    except FileNotFoundError:
+        logger.warning("osascript not found — notifications unavailable")
+        return False
+    except subprocess.TimeoutExpired:
+        logger.warning("osascript timed out")
+        return False
+    except Exception:
+        logger.exception("Unexpected error sending notification")
+        return False

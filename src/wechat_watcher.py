@@ -30,7 +30,7 @@ from typing import Any, Protocol
 
 from monitor_migration import get_checkpoint, set_checkpoint, migrate
 import monitor_rules_service as mru
-from alerts_service import create as create_alert
+from alerts_service import create as create_alert, send_notification
 
 
 # ─── Logging ─────────────────────────────────────────────────
@@ -248,6 +248,9 @@ def poll_single_chatroom(
             if result is not None:
                 mru.increment_match_count(rule["id"], triggered_at=msg.get("time", ""))
                 alert_count += 1
+                # Send macOS local notification (M2-4).
+                rule_label = rule.get("config", {}).get("name") or rule["type"]
+                send_notification(result, rule_name=rule_label)
             logger.debug(
                 "[%s] rule %d (%s) matched: %s",
                 chatroom_name, rule["id"], rule["type"], msg.get("content", "")[:60],
