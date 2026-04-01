@@ -304,6 +304,43 @@ export function sendReply(replyId: string): {
   };
 }
 
+// Edit the generated reply text for a queue item
+export function editReplyText(
+  replyId: string,
+  newText: string,
+): ReplyQueueRow | undefined {
+  const db = getDb();
+  const current = getReplyQueueById(replyId);
+  if (!current) return undefined;
+
+  // Only allow editing drafts, pending, or approved items (not sent/rejected)
+  if (current.status === 'sent' || current.status === 'rejected') {
+    throw new Error(`Cannot edit reply: status is '${current.status}'`);
+  }
+
+  db.prepare(`UPDATE reply_queue_v2 SET generated_reply = ? WHERE id = ?`).run(newText, replyId);
+  addAuditLog(replyId, 'edited', 'user', `Reply text edited (was ${current.generated_reply.length} chars, now ${newText.length} chars)`);
+
+  return getReplyQueueById(replyId);
+}
+
+/** Reject a reply with an optional reason */
+export function rejectReply(replyId: string, reason?: string): ReplyQueueRow | undefined {
+  const db = getDb();
+  const current = getReplyQueueById(replyId);
+  if (!current) return undefined;
+
+  const validTransitions = getValidTransitions(current.status);
+  if (!validTransitions.includes('rejected')) {
+    throw new Error(`Cannot reject: invalid transition from ${current.status}`);
+  }
+
+  db.prepare(`UPDATE reply_queue_v2 SET status = 'rejected' WHERE id = ?`).run(replyId);
+  addAuditLog(replyId, 'rejected', 'user', `Reply rejected${reason ? `: ${reason}` : ''}`);
+
+  return getReplyQueueById(replyId);
+}
+
 /** Get safety evaluation and cooldown info for a reply (without executing) */
 export function getReplySafetyInfo(replyId: string): {
   reply: ReplyQueueRow | undefined;
@@ -334,4 +371,127 @@ export function getReplySafetyInfo(replyId: string): {
       cooldownInfo: cooldown,
     },
   };
+}
+
+/**
+ * Enriched queue item that includes resolved rule name and alert content.
+ * Used by the TUI to display full context.
+ */
+export interface EnrichedReplyQueueItem extends ReplyQueueRow {
+  /** Display name for the rule that triggered this reply (e.g. "keyword:price" or "sender_match:Boss") */
+  rule_display_name: string;
+  /** Severity of the originating alert */
+  alert_severity: string | null;
+  /** Sender name from the original alert */
+  alert_sender_name: string | null;
+  /** Source type of the originating alert (group/private/moments) */
+  alert_source_type: string | null;
+}
+
+/** List reply queue items enriched with rule and alert information */
+export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: ReplyQueueRow['status'] | 'draft+pending' } = {}): EnrichedReplyQueueItem[] {
+  const db = getDb();
+  let sql = `
+    SELECT
+      rq.id, rq.rule_id, rq.alert_id, rq.target_type, rq.target_id,
+      rq.generated_reply, rq.source_context, rq.status, rq.created_at, rq.sent_at,
+      mr.name AS rule_name, mr.type AS rule_type, mr.config AS rule_config, mr.enabled AS rule_enabled,
+      a.severity AS alert_severity, a.sender_name AS alert_sender_name, a.source_type AS alert_source_type, a.content AS alert_content, a.source_name AS alert_source_name
+    FROM reply_queue_v2 rq
+    LEFT JOIN monitor_rules mr ON rq.rule_id = mr.id
+    LEFT JOIN alerts a ON rq.alert_id = a.id
+    WHERE 1=1
+  `;
+  const params: any[] = [];
+
+  if (filter.status) {
+    // Check for special combined status by string comparison
+    const statusStr = String(filter.status);
+    if (statusStr === 'draft+pending') {
+      sql += " AND rq.status IN ('draft', 'pending')";
+    } else {
+      sql += ' AND rq.status = ?';
+      params.push(filter.status);
+    }
+  }
+  if (filter.rule_id) {
+    sql += ' AND rq.rule_id = ?';
+    params.push(filter.rule_id);
+  }
+  if (filter.target_type) {
+    sql += ' AND rq.target_type = ?';
+    params.push(filter.target_type);
+  }
+  if (filter.target_id) {
+    sql += ' AND rq.target_id = ?';
+    params.push(filter.target_id);
+  }
+
+  sql += ' ORDER BY rq.created_at DESC';
+  sql += ` LIMIT ${filter.limit ?? 200} OFFSET ${filter.offset ?? 0}`;
+
+  const rows = db.prepare(sql).all(...params) as Array<{
+    id: string;
+    rule_id: string;
+    alert_id: string;
+    target_type: 'group' | 'private';
+    target_id: string;
+    generated_reply: string;
+    source_context: string | null;
+    status: 'draft' | 'pending' | 'approved' | 'rejected' | 'sent' | 'failed';
+    created_at: string;
+    sent_at: string | null;
+    rule_name: string | null;
+    rule_type: string | null;
+    rule_config: string | null;
+    rule_enabled: number | null;
+    alert_severity: string | null;
+    alert_sender_name: string | null;
+    alert_source_type: string | null;
+    alert_content: string | null;
+    alert_source_name: string | null;
+  }>;
+
+  return rows.map((row): EnrichedReplyQueueItem => {
+    // Build display name from rule metadata
+    let ruleDisplayName = row.rule_name ?? '';
+    const ruleType = row.rule_type;
+    if (!ruleDisplayName && ruleType) {
+      // Fallback: derive from rule type and config
+      try {
+        const config = row.rule_config ? JSON.parse(row.rule_config) as Record<string, unknown> : {} as Record<string, unknown>;
+        if (ruleType === 'keyword_match' && Array.isArray((config as any).keywords)) {
+          ruleDisplayName = `keyword:${(config as any).keywords.slice(0, 2).join(',')}`;
+        } else if (ruleType === 'sender_match' && Array.isArray((config as any).senders)) {
+          ruleDisplayName = `sender:${(config as any).senders.slice(0, 2).join(',')}`;
+        } else if (ruleType === 'group_match' && Array.isArray((config as any).group_ids)) {
+          ruleDisplayName = `group:${(config as any).group_ids.slice(0, 2).join(',')}`;
+        } else {
+          ruleDisplayName = ruleType;
+        }
+      } catch {
+        ruleDisplayName = ruleType;
+      }
+    }
+    if (!ruleDisplayName) {
+      ruleDisplayName = `rule:${(row.rule_id ?? '??').slice(0, 8)}`;
+    }
+
+    return {
+      id: row.id,
+      rule_id: row.rule_id,
+      alert_id: row.alert_id,
+      target_type: row.target_type,
+      target_id: row.target_id,
+      generated_reply: row.generated_reply,
+      source_context: row.source_context,
+      status: row.status,
+      created_at: row.created_at,
+      sent_at: row.sent_at,
+      rule_display_name: ruleDisplayName,
+      alert_severity: row.alert_severity,
+      alert_sender_name: row.alert_sender_name,
+      alert_source_type: row.alert_source_type,
+    };
+  });
 }
