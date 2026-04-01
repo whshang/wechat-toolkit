@@ -1,6 +1,15 @@
 import type { OpsTuiConfig } from '../config/app-config.js';
-import { maskSecret } from '../config/app-config.js';
+import { maskSecret, configPath } from '../config/app-config.js';
 import { runHealthCheck, runWechatCli } from './wechat-cli.js';
+
+function padEnd(str: string, targetLength: number): string {
+  return str.padEnd(targetLength);
+}
+
+function truncateStr(str: string, maxLength: number): string {
+  if (str.length <= maxLength) return str;
+  return str.slice(0, maxLength - 3) + '...';
+}
 
 type LocalCommandResult = {
   text: string;
@@ -50,18 +59,19 @@ function splitArgs(input: string): string[] {
 function helpText(config: OpsTuiConfig | null): string {
   const lines = [
     'Slash commands:',
-    '/help                        Show this help',
-    '/setup                       Re-open configuration wizard',
-    '/config                      Show current LLM config summary',
-    '/recent [limit]              Show recent sessions',
-    '/groups [keyword]            List groups or fuzzy-search groups',
-    '/msg <keyword> [days] [n]    Fetch group messages',
-    '/search <kw> [days] [n]      Search messages',
-    '/digest [days]               Read important-group digest',
-    '/sns [days]                  Read moments timeline with --all --compact',
-    '/notify                      Read moments notifications',
-    '/health                      Run health check',
-    '/wechat <args...>            Pass through to the local wechat CLI',
+    '',
+    '  /config                      Show current LLM config summary',
+    '  /digest [days]               Read important-group digest',
+    '  /groups [keyword]            List groups or fuzzy-search groups',
+    '  /health                      Run health check',
+    '  /help                        Show this help',
+    '  /msg <keyword> [days] [n]    Fetch group messages',
+    '  /notify                      Read moments notifications',
+    '  /recent [limit]              Show recent sessions',
+    '  /search <kw> [days] [n]      Search messages',
+    '  /setup                       Re-open configuration wizard',
+    '  /sns [days]                  Read moments timeline',
+    '  /wechat <args...>            Pass through to the local wechat CLI',
   ];
 
   if (!config) {
@@ -100,14 +110,26 @@ export async function executeLocalCommand(input: string, config: OpsTuiConfig | 
       if (!config) {
         return { text: 'No config found. Run /setup to configure the app.', status: 'Config missing' };
       }
+      const meta = config.modelMetadata ?? {};
+      const contextStr = typeof meta.contextWindow === 'number' ? `${meta.contextWindow.toLocaleString()} tokens` : '(unknown)';
+      const outputStr = typeof meta.maxOutputTokens === 'number' ? `${meta.maxOutputTokens.toLocaleString()} tokens` : '(unknown)';
       return {
         text: [
-          `Compatibility: ${config.apiCompatibility}`,
-          `Base URL: ${config.baseUrl}`,
-          `API key: ${maskSecret(config.apiKey)}`,
-          `Model: ${config.model}`,
-          `Context: ${config.modelMetadata?.contextWindow ?? '(unknown)'}`,
-          `Output: ${config.modelMetadata?.maxOutputTokens ?? '(unknown)'}`,
+          '',
+          '┌───────────────────────────────────────────┐',
+          '│           Current Configuration           │',
+          '├───────────────────────────────────────────┤',
+          `│  Status:        ${config.apiCompatibility === 'anthropic-compatible' ? '✓ Agent mode enabled   ' : '✗ Slash fallback only  '} │`,
+          '├──────────────┬────────────────────────────┤',
+          `│  Base URL     │ ${padEnd(truncateStr(config.baseUrl, 32), 28)} │`,
+          `│  API Key      │ ${padEnd(maskSecret(config.apiKey), 28)} │`,
+          `│  Model        │ ${padEnd(truncateStr(config.model, 32), 28)} │`,
+          `│  Context      │ ${padEnd(contextStr, 28)} │`,
+          `│  Max Output   │ ${padEnd(outputStr, 28)} │`,
+          '└──────────────┴────────────────────────────┘',
+          '',
+          `  Config file: ${configPath}`,
+          `  Last updated: ${config.updatedAt}`,
         ].join('\n'),
         status: 'Config',
       };

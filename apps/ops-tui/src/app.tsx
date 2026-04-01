@@ -308,6 +308,7 @@ export function App() {
                 input={input}
                 busy={busy}
                 status={status}
+                config={config}
                 onChange={setInput}
                 onSubmit={(value) => void handleChatSubmit(value)}
               />
