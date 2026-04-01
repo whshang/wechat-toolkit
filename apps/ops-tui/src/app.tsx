@@ -10,6 +10,7 @@ import { InboxScreen } from './screens/inbox-screen.js';
 import { MonitorScreen } from './screens/monitor-screen.js';
 import { ReplyQueueScreen } from './screens/reply-queue-screen.js';
 import { SetupScreen, type SetupDraft, type SetupStep } from './screens/setup-screen.js';
+import { clearSession, loadSession, saveSession } from './storage/session.js';
 
 type TabKey = 'chat' | 'inbox' | 'monitor' | 'reply-queue';
 const tabOrder: TabKey[] = ['chat', 'inbox', 'monitor', 'reply-queue'];
@@ -36,16 +37,39 @@ export function App() {
   const [setupStep, setSetupStep] = useState<SetupStep>('baseUrl');
   const [setupDraft, setSetupDraft] = useState<SetupDraft>(createInitialDraft());
   const [setupError, setSetupError] = useState('');
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      role: 'system',
-      content: 'WeChat Ops Copilot is starting. If no config is found, setup will guide you through base URL, key, and model selection.',
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [restorePrompt, setRestorePrompt] = useState(false);
+  const [pendingSession, setPendingSession] = useState<ChatMessage[] | null>(null);
 
   useEffect(() => {
     void (async () => {
-      const loaded = await loadAppConfig();
+      const [loaded, session] = await Promise.all([loadAppConfig(), loadSession()]);
+
+      if (session && session.messages.length > 0) {
+        setPendingSession(session.messages);
+        setRestorePrompt(true);
+        setMessages([
+          {
+            role: 'system',
+            content: `Previous session found (${session.messages.length} messages, saved ${session.savedAt}). Type "restore" to resume, or "new" to start fresh.`,
+          },
+        ]);
+        if (loaded) {
+          setConfig(loaded);
+          agentRef.current = createWechatOpsAgent(loaded);
+          setSetupMode(false);
+        }
+        setStatus(loaded ? 'Restore previous session?' : 'Setup required');
+        return;
+      }
+
+      setMessages([
+        {
+          role: 'system',
+          content: 'WeChat Ops Copilot is starting. If no config is found, setup will guide you through base URL, key, and model selection.',
+        },
+      ]);
+
       if (loaded) {
         setConfig(loaded);
         agentRef.current = createWechatOpsAgent(loaded);
@@ -71,6 +95,13 @@ export function App() {
       }
     })();
   }, []);
+
+  // Auto-save session when messages change (skip initial empty/restore-prompt state)
+  useEffect(() => {
+    if (messages.length > 0 && !restorePrompt) {
+      void saveSession(messages);
+    }
+  }, [messages, restorePrompt]);
 
   useInput((inputKey) => {
     if (inputKey === 'q') {
@@ -164,6 +195,48 @@ export function App() {
     if (!prompt || busy) return;
 
     setInput('');
+
+    // Handle restore prompt
+    if (restorePrompt && pendingSession) {
+      const normalized = prompt.toLowerCase();
+      if (normalized === 'restore' || normalized === 'r') {
+        setMessages([...pendingSession]);
+        setRestorePrompt(false);
+        setPendingSession(null);
+        setStatus('Session restored');
+        return;
+      }
+      // "new" or anything else — start fresh
+      setRestorePrompt(false);
+      setPendingSession(null);
+      await clearSession();
+      if (!config) {
+        setSetupMode(true);
+        setSetupStep('baseUrl');
+        setSetupDraft(createInitialDraft());
+        setSetupError('');
+        setMessages([{ role: 'system', content: 'Starting fresh. Complete setup to begin.' }]);
+        setStatus('Setup required');
+        return;
+      }
+      setMessages([
+        {
+          role: 'system',
+          content: `Session cleared. Loaded config for ${config.model}. Type /help for commands.`,
+        },
+      ]);
+      setStatus('Anthropic agent ready');
+      return;
+    }
+
+    // /clear command
+    if (prompt === '/clear') {
+      setMessages([{ role: 'system', content: 'Chat cleared. Session history wiped.' }]);
+      await clearSession();
+      setStatus('Chat cleared');
+      return;
+    }
+
     setBusy(true);
     setMessages((prev) => [...prev, { role: 'user', content: prompt }]);
 
