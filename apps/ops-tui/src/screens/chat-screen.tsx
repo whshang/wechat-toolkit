@@ -9,6 +9,8 @@ import { maskSecret } from '../config/app-config.js';
 export type ChatMessage = {
   role: 'user' | 'assistant' | 'system';
   content: string;
+  /** Optional unique identifier for React key stabilization; falls back to index-based key when absent. */
+  id?: string;
 };
 
 type ChatScreenProps = {
@@ -80,7 +82,7 @@ export function ChatScreen(props: ChatScreenProps) {
           <Text color="gray">No messages yet. Try: summarize the AI group today.</Text>
         ) : (
           props.messages.slice(-10).map((message, index) => (
-            <Box key={`${message.role}-${index}`} flexDirection="column" marginBottom={1}>
+            <Box key={message.id ?? `${message.role}-${index}`} flexDirection="column" marginBottom={1}>
               <Text color={roleColor[message.role]} bold>
                 {message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Copilot' : 'System'}
               </Text>

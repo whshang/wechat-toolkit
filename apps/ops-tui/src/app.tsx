@@ -15,6 +15,128 @@ import { clearSession, loadSession, saveSession } from './storage/session.js';
 type TabKey = 'chat' | 'inbox' | 'monitor' | 'reply-queue';
 const tabOrder: TabKey[] = ['chat', 'inbox', 'monitor', 'reply-queue'];
 
+// --- Submit guard & message deduplication helpers ---
+
+/**
+ * Deduplicate messages: when duplicate assistant or system messages share the same
+ * role+content within the last few entries, keep only the last occurrence.
+ * Prevents double-submit artefacts from leaking into the conversation thread.
+ */
+function deduplicateMessages(messages: ChatMessage[]): ChatMessage[] {
+  if (messages.length <= 1) return messages;
+
+  const result: ChatMessage[] = [];
+  const seen = new Map<string, number>(); // content-hash -> last index in result
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    const key = `${msg.role}:${msg.content}`;
+    const prevIndex = seen.get(key);
+
+    // Only dedupe non-user messages that are adjacent or near-adjacent (last 3)
+    const isRecentDuplicate = prevIndex !== undefined && i - prevIndex <= 3;
+    if (msg.role !== 'user' && isRecentDuplicate) {
+      // Replace previous occurrence with this one (keeps latest)
+      if (prevIndex !== undefined) {
+        result.splice(prevIndex, 1);
+        // Rebuild seen map for remaining items
+        seen.clear();
+        result.forEach((m, idx) => {
+          seen.set(`${m.role}:${m.content}`, idx);
+        });
+      }
+    } else {
+      seen.set(key, result.length);
+      result.push(msg);
+    }
+  }
+
+  return result;
+}
+
+/** Categorise common agent / API errors into actionable messages. */
+function formatAgentError(raw: unknown): string {
+  const message = raw instanceof Error ? raw.message : String(raw);
+  const lower = message.toLowerCase();
+
+  // --- Authentication errors ---
+  if (
+    lower.includes('authentication') ||
+    lower.includes('auth_error') ||
+    lower.includes('api_key') ||
+    lower.includes('apikey') ||
+    lower.includes('unauthorized') ||
+    /\b401\b/.test(lower) ||
+    lower.includes('invalid api key') ||
+    lower.includes('invalid_api_key')
+  ) {
+    return [
+      'Authentication failed — your API key was rejected.',
+      '',
+      'Fix: Run /setup to re-enter a valid API key, or run /config to review the current key.',
+    ].join('\n');
+  }
+
+  // --- Model not found ---
+  if (
+    lower.includes('model_not_found') ||
+    lower.includes('model not found') ||
+    lower.includes('invalid model') ||
+    lower.includes('unsupported model') ||
+    /\b404\b/.test(lower)
+  ) {
+    return [
+      `Model not found: the configured model was rejected by the server.`,
+      '',
+      'Fix: Run /setup and choose a valid model name, or run /config to see the current model.',
+    ].join('\n');
+  }
+
+  // --- Base URL / network errors ---
+  if (
+    lower.includes('fetch') ||
+    lower.includes('network') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('timeout') ||
+    lower.includes('eai_again')
+  ) {
+    return [
+      'Cannot reach the API server — check the base URL and network connection.',
+      '',
+      'Fix: Run /config to verify the base URL is correct, or run /setup to reconfigure.',
+    ].join('\n');
+  }
+
+  // --- Rate limits ---
+  if (
+    lower.includes('rate_limit') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    /\b429\b/.test(lower)
+  ) {
+    return [
+      'Rate limited — too many requests. Please wait a moment and try again.',
+    ].join('\n');
+  }
+
+  // --- Context window exceeded ---
+  if (
+    lower.includes('context_length') ||
+    lower.includes('context window') ||
+    lower.includes('too many tokens')
+  ) {
+    return [
+      'Context window exceeded — the conversation is too long for this model.',
+      '',
+      'Fix: Run /clear to start a new conversation, or use /setup to select a model with a larger context window.',
+    ].join('\n');
+  }
+
+  // --- Fallback ---
+  return `Agent error: ${message}\n\nIf this persists, run /config to review your settings or /setup to reconfigure.`;
+}
+
 function createInitialDraft(): SetupDraft {
   return {
     baseUrl: '',
@@ -27,6 +149,10 @@ function createInitialDraft(): SetupDraft {
 export function App() {
   const { exit } = useApp();
   const agentRef = useRef<ReturnType<typeof createWechatOpsAgent> | null>(null);
+
+  // Ref-based submit guard — synchronously prevents double-submits even when React
+  // state has not yet propagated (the classic Enter-key race window).
+  const isSubmittingRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<TabKey>('chat');
   const [input, setInput] = useState('');
@@ -192,8 +318,11 @@ export function App() {
 
   async function handleChatSubmit(value: string) {
     const prompt = value.trim();
-    if (!prompt || busy) return;
+    // Synchronous ref-guard — prevents double-submit even before React state propagates.
+    if (!prompt || busy || isSubmittingRef.current) return;
 
+    // Activate the guard immediately (before any async work or state updates).
+    isSubmittingRef.current = true;
     setInput('');
 
     // Handle restore prompt
@@ -204,6 +333,7 @@ export function App() {
         setRestorePrompt(false);
         setPendingSession(null);
         setStatus('Session restored');
+        isSubmittingRef.current = false;
         return;
       }
       // "new" or anything else — start fresh
@@ -217,15 +347,16 @@ export function App() {
         setSetupError('');
         setMessages([{ role: 'system', content: 'Starting fresh. Complete setup to begin.' }]);
         setStatus('Setup required');
-        return;
+      } else {
+        setMessages([
+          {
+            role: 'system',
+            content: `Session cleared. Loaded config for ${config.model}. Type /help for commands.`,
+          },
+        ]);
+        setStatus('Anthropic agent ready');
       }
-      setMessages([
-        {
-          role: 'system',
-          content: `Session cleared. Loaded config for ${config.model}. Type /help for commands.`,
-        },
-      ]);
-      setStatus('Anthropic agent ready');
+      isSubmittingRef.current = false;
       return;
     }
 
@@ -234,6 +365,7 @@ export function App() {
       setMessages([{ role: 'system', content: 'Chat cleared. Session history wiped.' }]);
       await clearSession();
       setStatus('Chat cleared');
+      isSubmittingRef.current = false;
       return;
     }
 
@@ -243,7 +375,7 @@ export function App() {
     try {
       if (prompt.startsWith('/') || !config || !agentRef.current) {
         const fallback = await executeLocalCommand(prompt, config);
-        setMessages((prev) => [...prev, { role: 'assistant', content: fallback.text }]);
+        setMessages((prev) => deduplicateMessages([...prev, { role: 'assistant', content: fallback.text }]));
         setStatus(fallback.status || 'Fallback');
         if (fallback.reopenSetup) {
           setSetupMode(true);
@@ -256,14 +388,17 @@ export function App() {
 
       setStatus('Querying local WeChat tools...');
       const result = await agentRef.current.prompt(prompt);
-      setMessages((prev) => [...prev, { role: 'assistant', content: result.text.trim() || '(empty response)' }]);
+      const assistantMsg: ChatMessage = { role: 'assistant', content: result.text.trim() || '(empty response)' };
+      setMessages((prev) => deduplicateMessages([...prev, assistantMsg]));
       setStatus(`Done in ${(result.duration_ms / 1000).toFixed(1)}s · ${result.num_turns} turns`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setMessages((prev) => [...prev, { role: 'system', content: `Agent error: ${message}` }]);
-      setStatus('Failed');
+      const formattedMessage = formatAgentError(error);
+      setMessages((prev) => deduplicateMessages([...prev, { role: 'system', content: formattedMessage }]));
+      const errorRaw = error instanceof Error ? error.message : String(error);
+      setStatus(`Failed: ${errorRaw.slice(0, 60)}`);
     } finally {
       setBusy(false);
+      isSubmittingRef.current = false;
     }
   }
 
