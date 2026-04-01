@@ -1,0 +1,27 @@
+{
+  "name": "@wechat-toolkit/ops-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TUI-first WeChat Ops Copilot built on open-agent-sdk and wechat-toolkit",
+  "scripts": {
+    "dev": "tsx src/main.tsx",
+    "start": "node --enable-source-maps dist/main.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@shipany/open-agent-sdk": "^0.1.7",
+    "ink": "^6.8.0",
+    "ink-spinner": "^5.0.0",
+    "ink-text-input": "^6.0.0",
+    "react": "^19.2.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.2",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3"
+  }
+}
