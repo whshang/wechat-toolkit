@@ -4,9 +4,13 @@ Monitor Rule Database Migration
 
 Creates and manages SQLite schema for the monitoring subsystem.
 Stored in the same DATA_DIR as wechat-toolkit configuration,
-in a separate unencrypted `metadata.db` file so the watcher loop,
+in a separate unencrypted ``metadata.db`` file so the watcher loop,
 TUI, and future Desktop App can all read/write rules without
 touching WeChat's SQLCipher databases.
+
+Schema history:
+  v1 - monitor_rules table
+  v2 - alerts + checkpoints tables (M2-2 polling watcher)
 """
 
 from __future__ import annotations
@@ -15,20 +19,56 @@ import os
 import sqlite3
 from contextlib import contextmanager
 
-# Re-use the project-level data directory discovery logic
 from wechat_keys import DATA_DIR
 
+# ──────────────────────────────────────────────────────────────
+# Schema version ───────────────────────────────────────────────
+# Bump this whenever a migration is added.
+CURRENT_SCHEMA_VERSION = 2
 
-# Schema version: bump this whenever a migration is added
-CURRENT_SCHEMA_VERSION = 1
 
+# ──────────────────────────────────────────────────────────────
+# Checkpoint helpers (used by the watcher loop) ────────────────
+
+def get_checkpoint(chatroom_id: str) -> int | None:
+    """Read the last checkpoint timestamp for a group chatroom."""
+    migrate()
+    with _connect() as conn:
+        return _get_checkpoint(conn, chatroom_id)
+
+
+def set_checkpoint(chatroom_id: str, ts: int) -> None:
+    """Persist a new checkpoint for *chatroom_id*.  *ts* is a unix epoch."""
+    migrate()
+    with _connect() as conn:
+        _set_checkpoint(conn, chatroom_id, ts)
+
+
+def _get_checkpoint(conn: sqlite3.Connection, chatroom_id: str) -> int | None:
+    """Return the last checkpoint (unix epoch) for *chatroom_id*, or None."""
+    row = conn.execute(
+        "SELECT last_check_time FROM checkpoints WHERE chatroom_id = ?;",
+        (chatroom_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _set_checkpoint(conn: sqlite3.Connection, chatroom_id: str, ts: int) -> None:
+    """Insert or update the checkpoint for *chatroom_id*."""
+    conn.execute(
+        "INSERT INTO checkpoints (chatroom_id, last_check_time) "
+        "VALUES (?, ?) ON CONFLICT(chatroom_id) DO UPDATE "
+        "SET last_check_time = excluded.last_check_time;",
+        (chatroom_id, ts),
+    )
+
+
+# ──────────────────────────────────────────────────────────────
+# Connection helpers ───────────────────────────────────────────
 
 def _db_path() -> str:
     """Absolute path to the metadata database."""
     return os.path.join(DATA_DIR, "metadata.db")
-
-
-# ─── Connection helpers ────────────────────────────────────────────
 
 
 def _ensure_dir() -> None:
@@ -52,8 +92,8 @@ def _connect() -> sqlite3.Connection:
         conn.close()
 
 
-# ─── Schema ───────────────────────────────────────────────────────
-
+# ──────────────────────────────────────────────────────────────
+# Schema definitions ───────────────────────────────────────────
 
 _MONITOR_RULES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS monitor_rules (
@@ -78,6 +118,39 @@ CREATE INDEX IF NOT EXISTS idx_monitor_rules_type_enabled
     ON monitor_rules (type, enabled);
 """
 
+_ALERTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS alerts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_id         INTEGER NOT NULL REFERENCES monitor_rules(id),
+    alert_type      TEXT    NOT NULL,
+    source_type     TEXT    NOT NULL CHECK(source_type IN ('group', 'private', 'moments')),
+    source_id       TEXT    NOT NULL,
+    source_name     TEXT,
+    content         TEXT    NOT NULL,
+    sender_id       TEXT,
+    sender_name     TEXT,
+    msg_create_time TEXT,
+    dedupe_key      TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    is_read         INTEGER NOT NULL DEFAULT 0,
+    is_resolved     INTEGER NOT NULL DEFAULT 0,
+    resolved_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_rule_id     ON alerts(rule_id);
+CREATE INDEX IF NOT EXISTS idx_alerts_created     ON alerts(created_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_unresolved  ON alerts(is_resolved)
+    WHERE is_resolved = 0;
+CREATE INDEX IF NOT EXISTS idx_alerts_dedupe      ON alerts(dedupe_key);
+"""
+
+_CHECKPOINTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS checkpoints (
+    chatroom_id     TEXT PRIMARY KEY,
+    last_check_time INTEGER NOT NULL DEFAULT 0
+);
+"""
+
 _SCHEMA_VERSION_TABLE = """
 CREATE TABLE IF NOT EXISTS _schema_version (
     version     INTEGER PRIMARY KEY,
@@ -86,13 +159,13 @@ CREATE TABLE IF NOT EXISTS _schema_version (
 """
 
 
-# ─── Migration functions ──────────────────────────────────────────
-
+# ──────────────────────────────────────────────────────────────
+# Migration functions ──────────────────────────────────────────
 
 def migrate(version: int | None = None) -> None:
     """Apply all pending migrations up to *version* (defaults to CURRENT_SCHEMA_VERSION).
 
-    Idempotent: calling `migrate()` multiple times is safe.
+    Idempotent: calling ``migrate()`` multiple times is safe.
     """
     target = version or CURRENT_SCHEMA_VERSION
 
@@ -106,7 +179,11 @@ def migrate(version: int | None = None) -> None:
         if last >= target:
             return
 
-        _apply_v1(conn)
+        for v in range(last + 1, target + 1):
+            if v == 1:
+                _apply_v1(conn)
+            elif v == 2:
+                _apply_v2(conn)
 
         conn.execute(
             "INSERT INTO _schema_version (version) VALUES (?);",
@@ -115,12 +192,18 @@ def migrate(version: int | None = None) -> None:
 
 
 def _apply_v1(conn: sqlite3.Connection) -> None:
-    """Create the monitor_rules table (initial schema)."""
+    """Initial schema: monitor_rules table."""
     conn.executescript(_MONITOR_RULES_SCHEMA)
 
 
-# ─── Utility ──────────────────────────────────────────────────────
+def _apply_v2(conn: sqlite3.Connection) -> None:
+    """M2-2: alerts + checkpoints tables for the polling watcher loop."""
+    conn.executescript(_ALERTS_SCHEMA)
+    conn.executescript(_CHECKPOINTS_SCHEMA)
 
+
+# ──────────────────────────────────────────────────────────────
+# Utility ──────────────────────────────────────────────────────
 
 def current_version() -> int:
     """Return the currently applied schema version, or 0 if no migration has run."""
