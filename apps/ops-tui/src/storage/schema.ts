@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const MIGRATIONS: Record<number, string> = {
   1: `
@@ -23,19 +23,21 @@ CREATE TABLE IF NOT EXISTS monitor_rules (
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
-  id TEXT PRIMARY KEY,
-  rule_id TEXT NOT NULL REFERENCES monitor_rules(id),
-  type TEXT NOT NULL,
-  severity TEXT NOT NULL DEFAULT 'info',
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule_id INTEGER NOT NULL REFERENCES monitor_rules(id),
+  alert_type TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low','medium','high','critical')),
   source_type TEXT NOT NULL CHECK(source_type IN ('group','private','moments')),
   source_id TEXT NOT NULL,
   source_name TEXT,
   content TEXT NOT NULL,
   sender_id TEXT,
   sender_name TEXT,
+  msg_create_time TEXT,
   is_read INTEGER NOT NULL DEFAULT 0,
   is_resolved INTEGER NOT NULL DEFAULT 0,
   dedupe_key TEXT,
+  status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','acked','dismissed')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   resolved_at TEXT
 );
