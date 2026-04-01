@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const MIGRATIONS: Record<number, string> = {
   1: `
@@ -150,5 +150,63 @@ CREATE INDEX IF NOT EXISTS idx_reply_queue_v2_created ON reply_queue_v2(created_
 CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_reply_id ON reply_audit_log_v2(reply_id);
 CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_action ON reply_audit_log_v2(action);
 CREATE INDEX IF NOT EXISTS idx_reply_audit_log_v2_created ON reply_audit_log_v2(created_at);
+`,
+
+  // M3-4: Whitelist and cooldown safety gates for reply send
+  // stoplist, cooldown registry, safety gate log, audit trail
+  3: `
+-- ─── Target stoplist (sensitive targets that block ALL replies) ───
+CREATE TABLE IF NOT EXISTS target_stoplist (
+  id TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL CHECK(target_type IN ('group', 'contact')),
+  target_id TEXT NOT NULL,
+  target_name TEXT,
+  reason TEXT NOT NULL DEFAULT 'sensitive-target',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(target_type, target_id)
+);
+
+-- ─── Keyword stoplist (blocks send if reply content matches) ───
+CREATE TABLE IF NOT EXISTS keyword_stoplist (
+  id TEXT PRIMARY KEY,
+  keyword TEXT NOT NULL,
+  case_sensitive INTEGER NOT NULL DEFAULT 0,
+  reason TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ─── Send cooldown registry (tracks last send time per target) ───
+CREATE TABLE IF NOT EXISTS send_cooldown (
+  id TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL CHECK(target_type IN ('group', 'contact')),
+  target_id TEXT NOT NULL,
+  last_send_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_reply_id TEXT,
+  cooldown_seconds INTEGER NOT NULL DEFAULT 3600,
+  expires_at TEXT NOT NULL DEFAULT (datetime('now', '+3600 seconds')),
+  UNIQUE(target_type, target_id)
+);
+
+-- ─── Safety gate evaluation log (records every gate check result) ───
+CREATE TABLE IF NOT EXISTS safety_gate_log (
+  id TEXT PRIMARY KEY,
+  reply_id TEXT NOT NULL REFERENCES reply_queue_v2(id),
+  gate_name TEXT NOT NULL CHECK(gate_name IN ('whitelist', 'stoplist', 'keyword_stoplist', 'cooldown', 'mode_check')),
+  result TEXT NOT NULL CHECK(result IN ('pass', 'fail', 'skip')),
+  detail TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ─── Default safety preferences ───
+INSERT OR IGNORE INTO operator_preferences (key, value) VALUES
+  ('default.reply_mode', 'review'),
+  ('default.cooldown_seconds', '3600'),
+  ('default.max_replies_per_day', '5');
+
+-- ─── Indexes ───
+CREATE INDEX IF NOT EXISTS idx_stoplist_target ON target_stoplist(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_send_cooldown_target ON send_cooldown(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_safety_gate_reply ON safety_gate_log(reply_id);
+CREATE INDEX IF NOT EXISTS idx_safety_gate_created ON safety_gate_log(created_at);
 `,
 };

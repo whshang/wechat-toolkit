@@ -11,3 +11,4 @@ export {
   resetSessionId,
 } from './session.js';
 export * from './monitor-rules.js';
+export * from './safety-gate.js';

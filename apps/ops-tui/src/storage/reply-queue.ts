@@ -188,3 +188,150 @@ export function listAuditLogs(limit = 100, offset = 0): ReplyAuditLogRow[] {
     'SELECT * FROM reply_audit_log_v2 ORDER BY created_at DESC LIMIT ? OFFSET ?'
   ).all(limit, offset) as ReplyAuditLogRow[];
 }
+
+// ─── Safety-Gate Integrated Approve ─────────────────────────────────────
+
+import {
+  evaluateSafetyGates,
+  recordCooldownSend,
+  getTargetCooldownStatus,
+  getReplyMode,
+  type SafetyEvaluation,
+} from './safety-gate.js';
+
+/**
+ * Approve a reply candidate with full safety gate evaluation.
+ * Returns the safety evaluation result. Approval is always recorded
+ * regardless of gate result — gates control send, not approval.
+ */
+export function approveReply(replyId: string): {
+  row: ReplyQueueRow | undefined;
+  safetyEval: SafetyEvaluation;
+} {
+  const db = getDb();
+  const current = getReplyQueueById(replyId);
+  if (!current) {
+    throw new Error(`Reply queue item not found: ${replyId}`);
+  }
+
+  // Update status to approved
+  const validTransitions = getValidTransitions(current.status);
+  if (!validTransitions.includes('approved')) {
+    throw new Error(`Cannot approve: invalid transition from ${current.status}`);
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE reply_queue_v2 SET status = 'approved' WHERE id = ?`).run(replyId);
+  addAuditLog(replyId, 'approved', 'user', `Reply approved (status: ${current.status} → approved)`);
+
+  // Evaluate safety gates (always, for audit trail)
+  const safetyEval = evaluateSafetyGates(
+    current.target_type,
+    current.target_id,
+    null,
+    replyId,
+    current.generated_reply,
+  );
+
+  return {
+    row: getReplyQueueById(replyId),
+    safetyEval,
+  };
+}
+
+/**
+ * Send a reply after gates are verified.
+ * Only succeeds if ALL safety gates pass and gates have been evaluated.
+ * Records cooldown after successful send.
+ */
+export function sendReply(replyId: string): {
+  row: ReplyQueueRow | undefined;
+  safetyEval: SafetyEvaluation;
+  gateCheckId: string; // unique id of this gate check for audit
+} {
+  const db = getDb();
+  const current = getReplyQueueById(replyId);
+  if (!current) {
+    throw new Error(`Reply queue item not found: ${replyId}`);
+  }
+
+  if (current.status !== 'approved') {
+    throw new Error(`Cannot send: reply status is '${current.status}', must be 'approved' first`);
+  }
+
+  // Evaluate ALL safety gates before sending
+  const safetyEval = evaluateSafetyGates(
+    current.target_type,
+    current.target_id,
+    null,
+    replyId,
+    current.generated_reply,
+  );
+
+  const gateCheckId = crypto.randomUUID();
+
+  if (!safetyEval.allowed) {
+    // Block send — record the failure
+    const failedGates = safetyEval.gates.filter(g => !g.passed);
+    const reasons = failedGates.map(g => `${g.name}: ${g.reason}`).join('; ');
+    db.prepare(`UPDATE reply_queue_v2 SET status = 'rejected' WHERE id = ?`).run(replyId);
+    addAuditLog(replyId, 'rejected', 'system', `Send blocked by safety gates: ${reasons}`);
+
+    return {
+      row: getReplyQueueById(replyId),
+      safetyEval,
+      gateCheckId,
+    };
+  }
+
+  // All gates passed — execute send
+  const now = new Date().toISOString();
+  db.prepare(`UPDATE reply_queue_v2 SET status = 'sent', sent_at = ? WHERE id = ?`).run(now, replyId);
+  addAuditLog(replyId, 'sent', 'system', `Reply sent successfully after all safety gates passed`);
+
+  // Record cooldown for this target
+  const wlTargetType = current.target_type === 'private' ? 'contact' : current.target_type;
+  recordCooldownSend(
+    wlTargetType,
+    current.target_id,
+    replyId,
+  );
+
+  return {
+    row: getReplyQueueById(replyId),
+    safetyEval,
+    gateCheckId,
+  };
+}
+
+/** Get safety evaluation and cooldown info for a reply (without executing) */
+export function getReplySafetyInfo(replyId: string): {
+  reply: ReplyQueueRow | undefined;
+  safetyEval: SafetyEvaluation;
+} {
+  const reply = getReplyQueueById(replyId);
+  if (!reply) {
+    return {
+      reply: undefined,
+      safetyEval: {
+        allowed: false,
+        gates: [],
+        replyMode: getReplyMode(),
+        cooldownInfo: null,
+      },
+    };
+  }
+
+  const wlTargetType = reply.target_type === 'private' ? 'contact' : reply.target_type;
+  const cooldown = getTargetCooldownStatus(wlTargetType, reply.target_id);
+
+  return {
+    reply,
+    safetyEval: {
+      allowed: true, // actual gates evaluated at send time
+      gates: [],
+      replyMode: getReplyMode(),
+      cooldownInfo: cooldown,
+    },
+  };
+}
