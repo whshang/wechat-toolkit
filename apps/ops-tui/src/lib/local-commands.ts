@@ -17,6 +17,14 @@ type LocalCommandResult = {
   reopenSetup?: boolean;
 };
 
+export function shouldUseSlashFallback(
+  input: string,
+  config: OpsTuiConfig | null,
+  agentAvailable: boolean,
+): boolean {
+  return input.trim().startsWith('/') || !config || !agentAvailable;
+}
+
 function splitArgs(input: string): string[] {
   const args: string[] = [];
   let current = '';
