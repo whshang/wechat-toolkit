@@ -69,11 +69,14 @@ def _set_checkpoint(conn: sqlite3.Connection, chatroom_id: str, ts: int) -> None
 
 def _db_path() -> str:
     """Absolute path to the metadata database."""
+    override = os.environ.get("WECHAT_TOOLKIT_METADATA_DB", "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
     return os.path.join(DATA_DIR, "metadata.db")
 
 
 def _ensure_dir() -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(_db_path()), exist_ok=True)
 
 
 @contextmanager
