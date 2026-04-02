@@ -68,6 +68,14 @@ class DataLayer(Protocol):
         """Return wxid -> nick_name mapping."""
         ...
 
+    def get_recent_sessions(self, limit: int = 100) -> list[dict]:
+        """Return recent session summaries for no-reply timeout evaluation."""
+        ...
+
+    def get_recent_moments(self, days: int = 1, limit: int = 200) -> list[dict]:
+        """Return recent Moments timeline items for topic evaluation."""
+        ...
+
 
 # ─── Default implementation (wraps wechat_query) ─────────────
 
@@ -112,6 +120,14 @@ class WechatDataLayer:
             limit=2000,                  # reasonable batch size per poll
         )
 
+    def get_recent_sessions(self, limit: int = 100) -> list[dict]:
+        import wechat_query
+        return wechat_query.get_recent_sessions(self._cache, limit=limit)
+
+    def get_recent_moments(self, days: int = 1, limit: int = 200) -> list[dict]:
+        import wechat_sns
+        return wechat_sns.get_sns_timeline(self._cache, days=days, limit=limit)
+
 
 # ─── Rule evaluators ────────────────────────────────────────
 # Each evaluator receives a ``MonitorRule`` config dict and a
@@ -132,6 +148,33 @@ def _msg_epoch(msg: dict) -> int:
             return int(time.mktime(time.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S")))
         except Exception:
             return 0
+
+
+def _session_epoch(session: dict) -> int:
+    """Best-effort unix epoch for a recent-session row's ``time`` field."""
+    return _msg_epoch(session)
+
+
+def _moment_epoch(moment: dict) -> int:
+    """Best-effort unix epoch for a moment row."""
+    raw = moment.get("create_time")
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(raw)
+    return _msg_epoch({"time": moment.get("time_str", "")})
+
+
+def _normalize_text(text: str) -> str:
+    text = (text or "").strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"[\?？!！,，.。:：;；、\-—~～'\"“”‘’()（）\[\]{}<>]", "", text)
+    return text
+
+
+def _looks_like_question(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    return ("?" in raw) or ("？" in raw) or raw.endswith(("吗", "嘛", "么", "呢"))
 
 
 def eval_keyword_match(rule: mru.MonitorRule, msg: dict) -> bool:
@@ -165,12 +208,24 @@ def eval_group_match(rule: mru.MonitorRule, msg: dict) -> bool:
 
 
 def eval_moments_topic(rule: mru.MonitorRule, msg: dict) -> bool:
-    """Not applicable for group chat messages — always False."""
-    return False
+    """Fire when a Moments item matches configured topics in text/title metadata."""
+    topics = rule["config"].get("topics", [])
+    if not topics:
+        return False
+    haystack = " ".join(
+        str(msg.get(k, ""))
+        for k in ("text", "link_title", "finder_desc", "finder_nickname", "weapp_title")
+    ).strip()
+    if not haystack:
+        return False
+    case_sensitive = rule["config"].get("case_sensitive", False)
+    text = haystack if case_sensitive else haystack.lower()
+    needles = topics if case_sensitive else [str(t).lower() for t in topics]
+    return any(topic and topic in text for topic in needles)
 
 
 def eval_repeated_question(rule: mru.MonitorRule, msg: dict) -> bool:
-    """Not evaluated per-message in v1; requires state tracking."""
+    """Per-message repeated-question evaluation is handled by batch state logic."""
     return False
 
 
@@ -191,6 +246,76 @@ def _dedupe_key(rule_id: int, msg: dict) -> str:
     content_snippet = msg.get("content", "")[:80]
     raw = f"{rule_id}:{msg.get('time', '')}:{content_snippet}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _dedupe_key_for_moment(rule_id: int, moment: dict) -> str:
+    content_snippet = str(moment.get("text", ""))[:80]
+    raw = f"{rule_id}:{moment.get('create_time', '')}:{moment.get('username', '')}:{content_snippet}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _dedupe_key_for_session(rule_id: int, session: dict) -> str:
+    raw = f"{rule_id}:{session.get('username', '')}:{session.get('time', '')}:{session.get('summary', '')[:80]}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _matches_sender_scope(rule: mru.MonitorRule, sender_name: str) -> bool:
+    senders = rule.get("config", {}).get("senders")
+    if not senders:
+        return True
+    return sender_name in senders
+
+
+def _matches_group_scope(rule: mru.MonitorRule, group_id: str) -> bool:
+    group_ids = rule.get("config", {}).get("group_ids")
+    if not group_ids:
+        return True
+    return group_id in group_ids
+
+
+def _collect_repeated_question_matches(
+    rule: mru.MonitorRule,
+    messages: list[dict],
+    last_ts: int,
+) -> list[dict]:
+    """Return new messages that satisfy the repeated-question rule within the window."""
+    cfg = rule.get("config", {})
+    window_seconds = int(cfg.get("window_seconds", 0) or 0)
+    min_occurrences = int(cfg.get("min_occurrences", 0) or 0)
+    if window_seconds <= 0 or min_occurrences < 2:
+        return []
+
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for msg in messages:
+        sender = msg.get("sender", "")
+        if not sender or not _matches_sender_scope(rule, sender):
+            continue
+        if not _matches_group_scope(rule, msg.get("chatroom_id", "")):
+            continue
+        content = msg.get("content", "")
+        if not _looks_like_question(content):
+            continue
+        normalized = _normalize_text(content)
+        if not normalized:
+            continue
+        grouped.setdefault((sender, normalized), []).append(msg)
+
+    matches: list[dict] = []
+    for same_msgs in grouped.values():
+        same_msgs.sort(key=_msg_epoch)
+        for idx, msg in enumerate(same_msgs):
+            msg_epoch = _msg_epoch(msg)
+            if msg_epoch <= last_ts:
+                continue
+            recent = [
+                prev for prev in same_msgs[: idx + 1]
+                if 0 <= msg_epoch - _msg_epoch(prev) <= window_seconds
+            ]
+            if len(recent) >= min_occurrences:
+                annotated = dict(msg)
+                annotated["repeat_count"] = len(recent)
+                matches.append(annotated)
+    return matches
 
 
 # ─── Core poll cycle ────────────────────────────────────────
@@ -266,6 +391,174 @@ def poll_single_chatroom(
     return alert_count
 
 
+def poll_repeated_questions(
+    chatroom_id: str,
+    chatroom_name: str,
+    rules: list[mru.MonitorRule],
+    contacts: dict,
+    data: DataLayer,
+) -> int:
+    """Evaluate repeated-question rules for one chatroom."""
+    repeated_rules = [r for r in rules if r["type"] == "repeated_question"]
+    if not repeated_rules:
+        return 0
+
+    last_ts = get_checkpoint(chatroom_id)
+    if last_ts is None:
+        return 0
+
+    messages = data.get_new_messages(chatroom_id, last_ts, contacts)
+    if not messages:
+        return 0
+
+    for msg in messages:
+        msg["chatroom_id"] = chatroom_id
+
+    alert_count = 0
+    for rule in repeated_rules:
+        for msg in _collect_repeated_question_matches(rule, messages, last_ts):
+            dk = _dedupe_key(rule["id"], msg)
+            result = create_alert(
+                rule_id=rule["id"],
+                alert_type=rule["type"],
+                source_type="group",
+                source_id=chatroom_id,
+                source_name=chatroom_name,
+                content=f"{msg.get('content', '')[:400]} (repeated {msg.get('repeat_count', 0)}x)",
+                sender_id=msg.get("sender", ""),
+                sender_name=msg.get("sender", ""),
+                msg_create_time=msg.get("time", ""),
+                dedupe_key=dk,
+            )
+            if result is not None:
+                mru.increment_match_count(rule["id"], triggered_at=msg.get("time", ""))
+                alert_count += 1
+                rule_label = rule.get("config", {}).get("name") or rule["type"]
+                send_notification(result, rule_name=rule_label)
+    return alert_count
+
+
+def poll_moments(
+    data: DataLayer,
+    rules: list[mru.MonitorRule],
+) -> int:
+    """Poll recent Moments timeline and emit topic alerts."""
+    moment_rules = [r for r in rules if r["type"] == "moments_topic"]
+    if not moment_rules:
+        return 0
+
+    checkpoint_id = "__moments__"
+    last_ts = get_checkpoint(checkpoint_id)
+    if last_ts is None:
+        now = int(time.time())
+        set_checkpoint(checkpoint_id, now)
+        logger.info("[moments] first poll, set baseline to %s", now)
+        return 0
+
+    moments = data.get_recent_moments(days=2, limit=200)
+    if not moments:
+        return 0
+
+    now = int(time.time())
+    alert_count = 0
+    for moment in moments:
+        moment_epoch = _moment_epoch(moment)
+        if moment_epoch <= last_ts:
+            continue
+        for rule in moment_rules:
+            if not eval_moments_topic(rule, moment):
+                continue
+            dk = _dedupe_key_for_moment(rule["id"], moment)
+            source_name = moment.get("nickname") or moment.get("username") or "Moments"
+            result = create_alert(
+                rule_id=rule["id"],
+                alert_type=rule["type"],
+                source_type="moments",
+                source_id=str(moment.get("username", "moments")),
+                source_name=str(source_name),
+                content=str(moment.get("text", ""))[:500],
+                sender_id=str(moment.get("username", "")) or None,
+                sender_name=str(source_name),
+                msg_create_time=moment.get("time_str", "") or None,
+                dedupe_key=dk,
+            )
+            if result is not None:
+                mru.increment_match_count(rule["id"], triggered_at=moment.get("time_str", "") or None)
+                alert_count += 1
+                rule_label = rule.get("config", {}).get("name") or rule["type"]
+                send_notification(result, rule_name=rule_label)
+
+    max_epoch = max((_moment_epoch(m) for m in moments), default=last_ts)
+    set_checkpoint(checkpoint_id, max(now, max_epoch))
+    return alert_count
+
+
+def poll_no_reply_timeouts(
+    data: DataLayer,
+    rules: list[mru.MonitorRule],
+) -> int:
+    """Evaluate no-reply timeout rules against recent session summaries."""
+    timeout_rules = [r for r in rules if r["type"] == "no_reply_timeout"]
+    if not timeout_rules:
+        return 0
+
+    baseline_id = "__no_reply_timeout__"
+    baseline = get_checkpoint(baseline_id)
+    if baseline is None:
+        baseline = int(time.time())
+        set_checkpoint(baseline_id, baseline)
+        logger.info("[no-reply] first poll, set baseline to %s", baseline)
+        return 0
+
+    now = int(time.time())
+    sessions = data.get_recent_sessions(limit=200)
+    alert_count = 0
+    for session in sessions:
+        session_epoch = _session_epoch(session)
+        username = session.get("username", "")
+        if not username or session_epoch < baseline:
+            continue
+        source_type = "group" if str(username).endswith("@chatroom") else "private"
+        source_name = session.get("sender") or username
+        for rule in timeout_rules:
+            cfg = rule.get("config", {})
+            timeout_seconds = int(cfg.get("timeout_seconds", 0) or 0)
+            if timeout_seconds <= 0:
+                continue
+            scope = cfg.get("scope", "all")
+            if scope == "group" and source_type != "group":
+                continue
+            if scope == "private" and source_type != "private":
+                continue
+            if cfg.get("senders") and source_name not in cfg.get("senders", []):
+                continue
+            if cfg.get("group_ids") and username not in cfg.get("group_ids", []):
+                continue
+            if now - session_epoch < timeout_seconds:
+                continue
+
+            dk = _dedupe_key_for_session(rule["id"], session)
+            content = f"No reply within {timeout_seconds}s: {session.get('summary', '')}".strip()
+            result = create_alert(
+                rule_id=rule["id"],
+                alert_type=rule["type"],
+                source_type=source_type,
+                source_id=str(username),
+                source_name=str(source_name),
+                content=content[:500],
+                sender_id=str(username),
+                sender_name=str(source_name),
+                msg_create_time=session.get("time", "") or None,
+                dedupe_key=dk,
+            )
+            if result is not None:
+                mru.increment_match_count(rule["id"], triggered_at=session.get("time", "") or None)
+                alert_count += 1
+                rule_label = rule.get("config", {}).get("name") or rule["type"]
+                send_notification(result, rule_name=rule_label)
+    return alert_count
+
+
 def poll_all(
     data: DataLayer,
     rule_filter: str | None = None,
@@ -290,9 +583,20 @@ def poll_all(
             total += poll_single_chatroom(
                 chatroom_id, chatroom_name, rules, contacts, data,
             )
+            total += poll_repeated_questions(
+                chatroom_id, chatroom_name, rules, contacts, data,
+            )
         except Exception:
             logger.exception("Error polling %s (%s)", chatroom_name, chatroom_id)
             # Continue to next chatroom — do not abort the loop.
+    try:
+        total += poll_moments(data, rules)
+    except Exception:
+        logger.exception("Error polling moments")
+    try:
+        total += poll_no_reply_timeouts(data, rules)
+    except Exception:
+        logger.exception("Error polling no-reply timeouts")
     return total
 
 

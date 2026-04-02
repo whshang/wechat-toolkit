@@ -71,6 +71,8 @@ def make_mock_layer(chatrooms=None, messages_by_chatroom=None, contacts=None):
     layer.list_monitored_chatrooms.return_value = chatrooms or []
     layer.get_contacts.return_value = contacts or {}
     layer.get_new_messages.return_value = messages_by_chatroom or []
+    layer.get_recent_sessions.return_value = []
+    layer.get_recent_moments.return_value = []
     return layer
 
 
@@ -119,15 +121,14 @@ class TestEvaluators:
         msg2 = {"chatroom_id": "other@chatroom"}
         assert watcher.eval_group_match(rule, msg2) is False
 
-    def test_moments_topic_always_false(self, mem_db):
-        # moments_topic is not applicable to group chat messages
+    def test_moments_topic_matches_text(self, mem_db):
         rule = mru.add("moments_topic", {"topics": ["AI"]})
-        assert watcher.eval_moments_topic(rule, {"content": "AI is great"}) is False
+        assert watcher.eval_moments_topic(rule, {"text": "AI is great"}) is True
+        assert watcher.eval_moments_topic(rule, {"text": "food is great"}) is False
 
-    def test_no_reply_timeout_skipped(self, mem_db):
-        rule = mru.add("no_reply_timeout", {"timeout_seconds": 3600})
-        fn = watcher.EVALUATOR_BY_TYPE["no_reply_timeout"]
-        assert fn(rule, {}) is False
+    def test_repeated_question_still_false_for_single_message_evaluator(self, mem_db):
+        rule = mru.add("repeated_question", {"window_seconds": 3600, "min_occurrences": 2})
+        assert watcher.eval_repeated_question(rule, {"content": "价格多少？"}) is False
 
 
 class TestDedupeKey:
@@ -269,6 +270,111 @@ class TestPollAll:
 
         total = watcher.poll_all(mock)
         assert total >= 2  # Two rooms, each produces 1 alert
+
+    def test_poll_all_includes_moments_and_no_reply(self, mem_db):
+        now = int(time.time())
+        monitor_migration.set_checkpoint("room1@chatroom", now - 7200)
+        monitor_migration.set_checkpoint("__moments__", now - 7200)
+        monitor_migration.set_checkpoint("__no_reply_timeout__", now - 7200)
+
+        keyword_rule = mru.add("keyword_match", {"keywords": ["pricing"]})
+        moments_rule = mru.add("moments_topic", {"topics": ["AI"]})
+        timeout_rule = mru.add("no_reply_timeout", {"timeout_seconds": 600})
+
+        msg_ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 300))
+        session_ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 3600))
+        mock = make_mock_layer(
+            chatrooms=[("room1@chatroom", "Room 1")],
+            messages_by_chatroom=[{"time": msg_ts, "sender": "Alice", "content": "pricing please"}],
+        )
+        mock.get_recent_moments.return_value = [{
+            "username": "wxid_m1",
+            "nickname": "MomentsUser",
+            "create_time": now - 200,
+            "time_str": msg_ts,
+            "text": "AI founder meetup today",
+        }]
+        mock.get_recent_sessions.return_value = [{
+            "time": session_ts,
+            "username": "lead-user",
+            "sender": "Lead User",
+            "summary": "Need a follow-up on budget discussion",
+        }]
+
+        total = watcher.poll_all(mock)
+        assert total >= 3
+        alerts = alr.list_alerts(limit=20)
+        assert any(a["alert_type"] == keyword_rule["type"] for a in alerts)
+        assert any(a["alert_type"] == moments_rule["type"] for a in alerts)
+        assert any(a["alert_type"] == timeout_rule["type"] for a in alerts)
+
+
+class TestStatefulRulePolling:
+    def test_repeated_question_rule_creates_alert(self, mem_db):
+        now = int(time.time())
+        monitor_migration.set_checkpoint("room1@chatroom", now - 7200)
+
+        rule = mru.add(
+            "repeated_question",
+            {"window_seconds": 3600, "min_occurrences": 2},
+        )
+        ts1 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 500))
+        ts2 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 100))
+        mock = make_mock_layer(
+            messages_by_chatroom=[
+                {"time": ts1, "sender": "Alice", "content": "价格多少？"},
+                {"time": ts2, "sender": "Alice", "content": "价格多少？"},
+            ],
+        )
+
+        total = watcher.poll_repeated_questions(
+            "room1@chatroom", "Room 1", [rule], {}, mock,
+        )
+        assert total == 1
+        alerts = alr.list_alerts()
+        assert len(alerts) == 1
+        assert alerts[0]["alert_type"] == "repeated_question"
+        assert "repeated" in alerts[0]["content"]
+
+    def test_moments_topic_poll_creates_alert(self, mem_db):
+        now = int(time.time())
+        monitor_migration.set_checkpoint("__moments__", now - 7200)
+        rule = mru.add("moments_topic", {"topics": ["AI"]})
+        mock = make_mock_layer()
+        mock.get_recent_moments.return_value = [{
+            "username": "wxid_ai",
+            "nickname": "AI Friend",
+            "create_time": now - 120,
+            "time_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 120)),
+            "text": "AI agent launch today",
+        }]
+
+        total = watcher.poll_moments(mock, [rule])
+        assert total == 1
+        alerts = alr.list_alerts()
+        assert len(alerts) == 1
+        assert alerts[0]["source_type"] == "moments"
+        assert alerts[0]["alert_type"] == "moments_topic"
+
+    def test_no_reply_timeout_poll_creates_alert(self, mem_db):
+        now = int(time.time())
+        monitor_migration.set_checkpoint("__no_reply_timeout__", now - 7200)
+        rule = mru.add("no_reply_timeout", {"timeout_seconds": 600})
+        session_ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - 1800))
+        mock = make_mock_layer()
+        mock.get_recent_sessions.return_value = [{
+            "time": session_ts,
+            "username": "lead-user",
+            "sender": "Lead User",
+            "summary": "Waiting on contract reply",
+        }]
+
+        total = watcher.poll_no_reply_timeouts(mock, [rule])
+        assert total == 1
+        alerts = alr.list_alerts()
+        assert len(alerts) == 1
+        assert alerts[0]["alert_type"] == "no_reply_timeout"
+        assert alerts[0]["source_type"] == "private"
 
 
 class TestRunLoop:
