@@ -1,5 +1,5 @@
 import type { OpsTuiConfig } from '../config/app-config.js';
-import { maskSecret, configPath } from '../config/app-config.js';
+import { formatConfigSummary } from '../core/operator-output.js';
 import { runHealthCheck, runWechatCli } from './wechat-cli.js';
 
 function padEnd(str: string, targetLength: number): string {
@@ -9,27 +9,6 @@ function padEnd(str: string, targetLength: number): string {
 function truncateStr(str: string, maxLength: number): string {
   if (str.length <= maxLength) return str;
   return str.slice(0, maxLength - 3) + '...';
-}
-
-function formatConfigSummary(config: OpsTuiConfig): string {
-  const meta = config.modelMetadata ?? {};
-  const contextStr = typeof meta.contextWindow === 'number' ? `${meta.contextWindow.toLocaleString()} tokens` : '(unknown)';
-  const outputStr = typeof meta.maxOutputTokens === 'number' ? `${meta.maxOutputTokens.toLocaleString()} tokens` : '(unknown)';
-  const provider = meta.provider ?? 'anthropic-compatible';
-
-  return [
-    'Config summary',
-    '──────────────',
-    `Status      : ${config.apiCompatibility === 'anthropic-compatible' ? 'Agent mode enabled' : 'Slash fallback only'}`,
-    `Provider    : ${provider}`,
-    `Base URL    : ${config.baseUrl}`,
-    `API Key     : ${maskSecret(config.apiKey)}`,
-    `Model       : ${config.model}`,
-    `Context     : ${contextStr}`,
-    `Max output  : ${outputStr}`,
-    `Config file : ${configPath}`,
-    `Updated at  : ${config.updatedAt}`,
-  ].join('\n');
 }
 
 type LocalCommandResult = {

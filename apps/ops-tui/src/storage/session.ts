@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 
-import type { ChatMessage } from '../screens/chat-screen.js';
+import type { ChatMessage } from '../core/chat-types.js';
 import {
   saveMessages as saveMessagesDb,
   loadMessages as loadMessagesDb,

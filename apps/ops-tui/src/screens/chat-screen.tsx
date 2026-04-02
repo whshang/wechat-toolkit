@@ -4,16 +4,8 @@ import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
 
 import type { OpsTuiConfig } from '../config/app-config.js';
-import { maskSecret } from '../config/app-config.js';
-
-export type ChatMessage = {
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  /** Optional unique identifier for React key stabilization; falls back to index-based key when absent. */
-  id?: string;
-  /** Flag indicating this message is the active streaming placeholder. */
-  isStreaming?: boolean;
-};
+import type { ChatMessage } from '../core/chat-types.js';
+import { formatChatConfigBanner } from '../core/operator-output.js';
 
 type ChatScreenProps = {
   messages: ChatMessage[];
@@ -46,12 +38,7 @@ function renderMessageContent(message: ChatMessage, shouldTruncate: boolean): st
 
 export function ChatScreen(props: ChatScreenProps) {
   const isConfigured = props.config !== null;
-  const modelName = props.config?.model ?? '—';
-  const endpoint = props.config?.baseUrl ?? '—';
-  const maskedKey = props.config ? maskSecret(props.config.apiKey) : '—';
-  const compat = props.config?.apiCompatibility ?? '—';
-  const contextWindow = props.config?.modelMetadata?.contextWindow;
-  const maxOutput = props.config?.modelMetadata?.maxOutputTokens;
+  const bannerLines = formatChatConfigBanner(props.config);
 
   // Find the most recent streaming message
   const streamingMsg = [...props.messages].reverse().find((m) => m.isStreaming) ?? undefined;
@@ -71,34 +58,11 @@ export function ChatScreen(props: ChatScreenProps) {
               {' '}{isConfigured ? 'Backend configured' : 'Not configured'}
             </Text>
           </Box>
-          <Box>
-            <Text color="gray">  Model:         </Text>
-            <Text>{modelName}</Text>
-          </Box>
-          <Box>
-            <Text color="gray">  Endpoint:      </Text>
-            <Text>{endpoint}</Text>
-          </Box>
-          <Box>
-            <Text color="gray">  API Key:       </Text>
-            <Text>{maskedKey}</Text>
-          </Box>
-          <Box>
-            <Text color="gray">  Compatibility: </Text>
-            <Text>{compat}</Text>
-          </Box>
-          {isConfigured && (
-            <>
-              <Box>
-                <Text color="gray">  Context:       </Text>
-                <Text>{typeof contextWindow === 'number' ? `${contextWindow.toLocaleString()} tokens` : '(unknown)'}</Text>
-              </Box>
-              <Box>
-                <Text color="gray">  Max output:    </Text>
-                <Text>{typeof maxOutput === 'number' ? `${maxOutput.toLocaleString()} tokens` : '(unknown)'}</Text>
-              </Box>
-            </>
-          )}
+          {bannerLines.map((line) => (
+            <Box key={line}>
+              <Text color="gray">  {line}</Text>
+            </Box>
+          ))}
         </Box>
       </Box>
 
@@ -106,7 +70,7 @@ export function ChatScreen(props: ChatScreenProps) {
       <Box borderStyle="round" borderColor="cyan" paddingX={1} paddingY={0} flexDirection="column">
         <Text color="cyan" bold>Chat</Text>
           <Text color="gray">
-            Ask about group chats, private chats, moments, follow-ups, and operational risks.
+            Ask about group chats, private chats, moments, follow-ups, risks, leads, and next operator actions.
           </Text>
       </Box>
 

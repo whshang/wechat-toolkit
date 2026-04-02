@@ -4,8 +4,10 @@ import { Box, Text, useApp, useInput } from 'ink';
 import { createWechatOpsAgent } from './agent/create-agent.js';
 import { configPath, maskSecret, type ApiTestResult, type OpsTuiConfig, loadAppConfig, saveAppConfig, testApiConnection } from './config/app-config.js';
 import { lookupModelMetadata } from './config/models-dev.js';
+import type { ChatMessage } from './core/chat-types.js';
+import { formatInboxNavLabel, formatSavedConfigSummary } from './core/operator-output.js';
 import { executeLocalCommand } from './lib/local-commands.js';
-import { ChatScreen, type ChatMessage } from './screens/chat-screen.js';
+import { ChatScreen } from './screens/chat-screen.js';
 import { InboxScreen } from './screens/inbox-screen.js';
 import { MonitorScreen } from './screens/monitor-screen.js';
 import { ReplyQueueScreen } from './screens/reply-queue-screen.js';
@@ -169,27 +171,6 @@ function buildSetupFingerprint(draft: SetupDraft): string {
     apiKey: draft.apiKey,
     model: draft.model.trim(),
   });
-}
-
-function formatSavedConfigSummary(config: OpsTuiConfig): string {
-  const meta = config.modelMetadata ?? {};
-  const lines = [
-    'Saved config summary',
-    '',
-    `- Mode: ${config.apiCompatibility}`,
-    `- Base URL: ${config.baseUrl}`,
-    `- API key: ${maskSecret(config.apiKey)}`,
-    `- Model: ${config.model}`,
-    `- Provider: ${meta.provider || '(unknown)'}`,
-    `- Context window: ${typeof meta.contextWindow === 'number' ? meta.contextWindow.toLocaleString() : '(unknown)'}`,
-    `- Max output: ${typeof meta.maxOutputTokens === 'number' ? meta.maxOutputTokens.toLocaleString() : '(unknown)'}`,
-    `- Config file: ${configPath}`,
-    `- Updated at: ${config.updatedAt}`,
-    '',
-    'Agent mode is enabled. Slash commands still work via /help.',
-  ];
-
-  return lines.join('\n');
 }
 
 export function App() {
@@ -681,18 +662,6 @@ export function App() {
     [activeTab],
   );
 
-  function renderInboxNavLabel(): string {
-    if (alertCount === 0) return '2 inbox';
-    // Build a compact badge like "2 inbox [3!]" where ! indicates critical
-    const parts = ['2 inbox'];
-    const badges: string[] = [];
-    if (alertBadge.critical > 0) badges.push(`${alertBadge.critical}!`);
-    if (alertBadge.high > 0) badges.push(`${alertBadge.high}`);
-    if (badges.length === 0 && alertCount > 0) badges.push(`${alertCount}`);
-    if (badges.length > 0) parts.push(`[${badges.join(',')}]`);
-    return parts.join(' ');
-  }
-
   return (
     <Box flexDirection="column" padding={1}>
       <Box borderStyle="round" borderColor="blue" paddingX={1} paddingY={0} justifyContent="space-between">
@@ -721,7 +690,7 @@ export function App() {
           <Box marginTop={1} gap={2}>
             {tabOrder.map((tab, idx) => {
               const isActive = tab === activeTab;
-              const label = tab === 'inbox' ? renderInboxNavLabel() : `${idx + 1} ${tab}`;
+              const label = tab === 'inbox' ? formatInboxNavLabel(alertCount, alertBadge) : `${idx + 1} ${tab}`;
               const color = isActive ? 'cyan' : (tab === 'inbox' && alertCount > 0 ? 'yellow' : 'gray');
               return (
                 <Text key={tab} color={color}>

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getDb } from './db.js';
-import type { ChatMessage } from '../screens/chat-screen.js';
+import type { ChatMessage } from '../core/chat-types.js';
 
 /** Save a single message to the conversation_memory table. */
 export function saveMessage(sessionId: string, message: ChatMessage): void {
