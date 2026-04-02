@@ -74,7 +74,7 @@ export function getReplyQueueById(id: string): ReplyQueueRow | undefined {
 // Valid status transitions
 function getValidTransitions(from: ReplyQueueRow['status']): ReplyQueueRow['status'][] {
   const transitions: Record<ReplyQueueRow['status'], ReplyQueueRow['status'][]> = {
-    'draft': ['pending', 'rejected'],
+    'draft': ['pending', 'approved', 'rejected'],
     'pending': ['approved', 'rejected'],
     'approved': ['sent', 'rejected'],
     'rejected': ['pending'],
@@ -271,11 +271,11 @@ export function sendReply(replyId: string): {
   const gateCheckId = crypto.randomUUID();
 
   if (!safetyEval.allowed) {
-    // Block send — record the failure
+    // Block send at runtime, but keep the item in approved state so operators
+    // can retry after cooldown expiry or after policy changes.
     const failedGates = safetyEval.gates.filter(g => !g.passed);
     const reasons = failedGates.map(g => `${g.name}: ${g.reason}`).join('; ');
-    db.prepare(`UPDATE reply_queue SET status = 'rejected' WHERE id = ?`).run(replyId);
-    addAuditLog(replyId, 'rejected', 'system', `Send blocked by safety gates: ${reasons}`);
+    addAuditLog(replyId, 'failed', 'system', `Send blocked by safety gates: ${reasons}`);
 
     return {
       row: getReplyQueueById(replyId),
@@ -318,7 +318,7 @@ export function editReplyText(
     throw new Error(`Cannot edit reply: status is '${current.status}'`);
   }
 
-  db.prepare(`UPDATE reply_queue_v2 SET generated_reply = ? WHERE id = ?`).run(newText, replyId);
+  db.prepare(`UPDATE reply_queue SET generated_reply = ? WHERE id = ?`).run(newText, replyId);
   addAuditLog(replyId, 'edited', 'user', `Reply text edited (was ${current.generated_reply.length} chars, now ${newText.length} chars)`);
 
   return getReplyQueueById(replyId);
@@ -335,7 +335,7 @@ export function rejectReply(replyId: string, reason?: string): ReplyQueueRow | u
     throw new Error(`Cannot reject: invalid transition from ${current.status}`);
   }
 
-  db.prepare(`UPDATE reply_queue_v2 SET status = 'rejected' WHERE id = ?`).run(replyId);
+  db.prepare(`UPDATE reply_queue SET status = 'rejected' WHERE id = ?`).run(replyId);
   addAuditLog(replyId, 'rejected', 'user', `Reply rejected${reason ? `: ${reason}` : ''}`);
 
   return getReplyQueueById(replyId);
@@ -359,17 +359,16 @@ export function getReplySafetyInfo(replyId: string): {
     };
   }
 
-  const wlTargetType = reply.target_type === 'private' ? 'contact' : reply.target_type;
-  const cooldown = getTargetCooldownStatus(wlTargetType, reply.target_id);
-
   return {
     reply,
-    safetyEval: {
-      allowed: true, // actual gates evaluated at send time
-      gates: [],
-      replyMode: getReplyMode(),
-      cooldownInfo: cooldown,
-    },
+    safetyEval: evaluateSafetyGates(
+      reply.target_type,
+      reply.target_id,
+      null,
+      reply.id,
+      reply.generated_reply,
+      { persistLog: false },
+    ),
   };
 }
 
@@ -397,7 +396,7 @@ export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: Rep
       rq.generated_reply, rq.source_context, rq.status, rq.created_at, rq.sent_at,
       mr.name AS rule_name, mr.type AS rule_type, mr.config AS rule_config, mr.enabled AS rule_enabled,
       a.severity AS alert_severity, a.sender_name AS alert_sender_name, a.source_type AS alert_source_type, a.content AS alert_content, a.source_name AS alert_source_name
-    FROM reply_queue_v2 rq
+    FROM reply_queue rq
     LEFT JOIN monitor_rules mr ON rq.rule_id = mr.id
     LEFT JOIN alerts a ON rq.alert_id = a.id
     WHERE 1=1

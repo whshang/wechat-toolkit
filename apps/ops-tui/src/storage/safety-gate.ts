@@ -291,10 +291,14 @@ export function evaluateSafetyGates(
   targetName: string | undefined | null,
   replyId: string,
   replyContent: string,
+  options?: {
+    persistLog?: boolean;
+  },
 ): SafetyEvaluation {
   const gates: GateResult[] = [];
   const db = getDb();
   const wlTargetType = targetType === 'private' ? 'contact' : targetType;
+  const persistLog = options?.persistLog ?? true;
 
   // Gate 1: Whitelist check
   const whitelisted = isWhitelisted(targetType, targetId);
@@ -345,13 +349,15 @@ export function evaluateSafetyGates(
     reason: `Reply mode is '${replyMode}' (suggest=manual, review=approve-then-send, auto=auto-send)`,
   });
 
-  // Log all gate evaluations to the safety gate log
-  for (const gate of gates) {
-    const id = crypto.randomUUID();
-    const gateResult: 'pass' | 'fail' | 'skip' = gate.passed ? 'pass' : 'fail';
-    db.prepare(
-      'INSERT INTO safety_gate_log (id, reply_id, gate_name, result, detail) VALUES (?, ?, ?, ?, ?)'
-    ).run(id, replyId, gate.name, gateResult, gate.reason);
+  // Log all gate evaluations to the safety gate log when executing a real runtime check
+  if (persistLog) {
+    for (const gate of gates) {
+      const id = crypto.randomUUID();
+      const gateResult: 'pass' | 'fail' | 'skip' = gate.passed ? 'pass' : 'fail';
+      db.prepare(
+        'INSERT INTO safety_gate_log (id, reply_id, gate_name, result, detail) VALUES (?, ?, ?, ?, ?)'
+      ).run(id, replyId, gate.name, gateResult, gate.reason);
+    }
   }
 
   // Determine if sending is allowed: ALL gates must pass
