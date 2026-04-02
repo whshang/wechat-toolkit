@@ -83,6 +83,37 @@ The following are already verified:
 - config save/load works with a temporary HOME
 - local `wechat` CLI bridge works for `recent` and `health`
 
+## Branch green discipline
+
+Keep `apps/ops-tui` typecheck green throughout feature development.
+
+Required verification rhythm:
+
+1. **Before starting any new feature work**
+   ```bash
+   cd apps/ops-tui
+   npm run typecheck
+   ```
+   If this is not green, stop feature work and restore the static baseline first.
+
+2. **After edits that touch shared types or monitor flows**
+   Run `npm run typecheck` again, especially after changes under:
+   - `src/storage/**`
+   - `src/screens/**`
+   - any rule/config/type definitions used by monitor or inbox views
+
+3. **Before handoff or commit**
+   Re-run:
+   ```bash
+   cd apps/ops-tui
+   npm run typecheck
+   ```
+
+4. **If a regression appears**
+   Treat restoring typecheck as P0. Fix the static baseline before continuing feature work.
+
+Current branch checkpoint: `apps/ops-tui` typecheck has been re-confirmed green in the current phase.
+
 ## Next steps
 
 - monitor runtime and local inbox state
