@@ -37,8 +37,10 @@ On first launch, the app opens a setup wizard and guides you through:
 3. **Model name** — auto-enriched with metadata from `models.dev`
 4. **Confirm & test** — an action menu at the final step:
    - 🔍 **Test Connection** — sends a minimal request to verify the API key works before saving. Reports detailed diagnostics (timeout, 401/403/404, rate limits). Tries both Anthropic `/v1/messages` and OpenAI-compatible `/v1/chat/completions` endpoints.
-   - 💾 **Save & Continue** — persist config and enter agent mode
+   - 💾 **Save & Continue** — automatically runs the connection test first if the current values have not already passed, then persists config and enters agent mode
    - ← **Back** — return to edit the model name
+
+After setup completes, the app posts a saved config summary into the chat view showing the masked key, selected model, metadata, config path, and last update time.
 
 The config is stored locally at:
 

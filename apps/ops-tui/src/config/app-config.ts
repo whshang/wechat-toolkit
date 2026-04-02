@@ -9,6 +9,8 @@ export type ApiTestResult = {
   status: number | null;
   message: string;
   model?: string;
+  endpointType?: 'anthropic' | 'openai';
+  attemptedUrl?: string;
 };
 
 export type ModelMetadata = {
@@ -76,6 +78,60 @@ export function maskSecret(secret: string): string {
   return `${secret.slice(0, 4)}...${secret.slice(-4)}`;
 }
 
+function extractErrorMessage(bodyText: string): string | null {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: string | { message?: string; type?: string; code?: string };
+      message?: string;
+    };
+    if (typeof parsed.error === 'string') return parsed.error;
+    if (parsed.error && typeof parsed.error === 'object') {
+      const pieces = [parsed.error.message, parsed.error.type, parsed.error.code].filter(Boolean);
+      if (pieces.length > 0) return pieces.join(' · ');
+    }
+    if (typeof parsed.message === 'string') return parsed.message;
+  } catch {
+    // Ignore JSON parsing failures and fall back to raw text.
+  }
+
+  const compact = bodyText.trim().replace(/\s+/g, ' ');
+  return compact ? compact.slice(0, 240) : null;
+}
+
+function buildFailureMessage(
+  status: number,
+  details: string | null,
+  url: string,
+  endpointType: 'anthropic' | 'openai',
+): string {
+  const endpointLabel = endpointType === 'anthropic' ? 'Anthropic-compatible endpoint' : 'OpenAI-compatible endpoint';
+  const detailLine = details ? `\nDetails: ${details}` : '';
+
+  switch (status) {
+    case 400:
+      return `${endpointLabel} rejected the request.${detailLine}\nAction: Check that the model name is valid for this backend and that the base URL points to the correct API root (${url}).`;
+    case 401:
+      return `${endpointLabel} rejected the API key.${detailLine}\nAction: Re-enter the API key in /setup and make sure it belongs to this backend.`;
+    case 403:
+      return `${endpointLabel} refused access.${detailLine}\nAction: Confirm this key has permission to use the selected model and endpoint.`;
+    case 404:
+      return `${endpointLabel} was not found at ${url}.${detailLine}\nAction: Check the base URL carefully. It should be the server root, not the full /messages or /chat/completions path.`;
+    case 408:
+      return `${endpointLabel} timed out.${detailLine}\nAction: Retry once. If it keeps happening, verify network reachability and server health.`;
+    case 422:
+      return `${endpointLabel} could not validate the request.${detailLine}\nAction: The model name is likely invalid for this backend. Re-run /setup and choose a model this server actually exposes.`;
+    case 429:
+      return `${endpointLabel} is reachable and the credentials look usable, but the server is rate limiting this test.${detailLine}\nAction: You can save this config now and retry after the limit resets.`;
+    case 500:
+    case 502:
+    case 503:
+    case 504:
+      return `${endpointLabel} returned a server error (HTTP ${status}).${detailLine}\nAction: The config may still be correct. Retry shortly, or check the backend service status if this persists.`;
+    default:
+      return `${endpointLabel} returned HTTP ${status}.${detailLine}\nAction: Verify base URL, model, and API key, then retry the connection test.`;
+  }
+}
+
 /**
  * Test an anthropic-compatible API endpoint before saving config.
  * Sends a minimal message to verify the key works at the given baseUrl.
@@ -113,7 +169,13 @@ export async function testApiConnection(
   };
 
   // Try Anthropic-compatible endpoint first
-  const anthropicResult = await trySingleRequest(anthropicUrl, anthropicBody, anthropicHeaders, controller.signal);
+  const anthropicResult = await trySingleRequest(
+    anthropicUrl,
+    anthropicBody,
+    anthropicHeaders,
+    controller.signal,
+    'anthropic',
+  );
   if (anthropicResult.status !== 404) {
     clearTimeout(timer);
     return anthropicResult;
@@ -132,7 +194,7 @@ export async function testApiConnection(
   };
 
   clearTimeout(timer);
-  return trySingleRequest(openAiUrl, openAiBody, openAiHeaders, new AbortController().signal);
+  return trySingleRequest(openAiUrl, openAiBody, openAiHeaders, new AbortController().signal, 'openai');
 }
 
 /**
@@ -143,6 +205,7 @@ async function trySingleRequest(
   body: string,
   headers: Record<string, string>,
   signal: AbortSignal,
+  endpointType: 'anthropic' | 'openai',
 ): Promise<ApiTestResult> {
   let response: Response;
   try {
@@ -150,37 +213,46 @@ async function trySingleRequest(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('aborted') || message.includes('timeout')) {
-      return { ok: false, status: null, message: 'Connection timed out (15s). Check the base URL and network.' };
+      return {
+        ok: false,
+        status: null,
+        endpointType,
+        attemptedUrl: url,
+        message: `Connection timed out after 15s while calling ${url}.\nAction: Check the base URL, proxy settings, and network reachability, then retry.`,
+      };
     }
-    return { ok: false, status: null, message: `Connection failed: ${message}` };
+    return {
+      ok: false,
+      status: null,
+      endpointType,
+      attemptedUrl: url,
+      message: `Could not reach ${url}.\nDetails: ${message}\nAction: Check the base URL, DNS/network access, and whether the backend is running.`,
+    };
   }
 
   if (response.ok) {
-    return { ok: true, status: response.status, message: 'API key is valid. Connection successful.' };
+    return {
+      ok: true,
+      status: response.status,
+      endpointType,
+      attemptedUrl: url,
+      message: `Connection successful. ${endpointType === 'anthropic' ? 'Anthropic-compatible' : 'OpenAI-compatible'} test request was accepted by ${url}.`,
+    };
   }
 
-  let details = '';
+  let details: string | null = null;
   try {
     const bodyText = await response.text();
-    if (bodyText.length < 500) {
-      details = ` (${bodyText})`;
-    } else {
-      details = ' (response body truncated)';
-    }
+    details = extractErrorMessage(bodyText);
   } catch {
     // ignore body parsing errors
   }
 
-  switch (response.status) {
-    case 401:
-      return { ok: false, status: 401, message: `Authentication failed${details}. Check the API key.` };
-    case 403:
-      return { ok: false, status: 403, message: `Forbidden${details}. API key may lack permissions.` };
-    case 404:
-      return { ok: false, status: 404, message: `Not found${details}. Verify the base URL and model name.` };
-    case 429:
-      return { ok: true, status: 429, message: `Rate limited — key works but quota is exhausted${details}.` };
-    default:
-      return { ok: false, status: response.status, message: `Request failed: HTTP ${response.status}${details}` };
-  }
+  return {
+    ok: response.status === 429,
+    status: response.status,
+    endpointType,
+    attemptedUrl: url,
+    message: buildFailureMessage(response.status, details, url, endpointType),
+  };
 }

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 
 import { createWechatOpsAgent } from './agent/create-agent.js';
-import { type ApiTestResult, type OpsTuiConfig, loadAppConfig, saveAppConfig, testApiConnection } from './config/app-config.js';
+import { configPath, maskSecret, type ApiTestResult, type OpsTuiConfig, loadAppConfig, saveAppConfig, testApiConnection } from './config/app-config.js';
 import { lookupModelMetadata } from './config/models-dev.js';
 import { executeLocalCommand } from './lib/local-commands.js';
 import { ChatScreen, type ChatMessage } from './screens/chat-screen.js';
@@ -148,6 +148,35 @@ function createInitialDraft(): SetupDraft {
   };
 }
 
+function buildSetupFingerprint(draft: SetupDraft): string {
+  return JSON.stringify({
+    baseUrl: draft.baseUrl.trim(),
+    apiKey: draft.apiKey,
+    model: draft.model.trim(),
+  });
+}
+
+function formatSavedConfigSummary(config: OpsTuiConfig): string {
+  const meta = config.modelMetadata ?? {};
+  const lines = [
+    'Saved config summary',
+    '',
+    `- Mode: ${config.apiCompatibility}`,
+    `- Base URL: ${config.baseUrl}`,
+    `- API key: ${maskSecret(config.apiKey)}`,
+    `- Model: ${config.model}`,
+    `- Provider: ${meta.provider || '(unknown)'}`,
+    `- Context window: ${typeof meta.contextWindow === 'number' ? meta.contextWindow.toLocaleString() : '(unknown)'}`,
+    `- Max output: ${typeof meta.maxOutputTokens === 'number' ? meta.maxOutputTokens.toLocaleString() : '(unknown)'}`,
+    `- Config file: ${configPath}`,
+    `- Updated at: ${config.updatedAt}`,
+    '',
+    'Agent mode is enabled. Slash commands still work via /help.',
+  ];
+
+  return lines.join('\n');
+}
+
 export function App() {
   const { exit } = useApp();
   const agentRef = useRef<ReturnType<typeof createWechatOpsAgent> | null>(null);
@@ -167,6 +196,7 @@ export function App() {
   const [setupError, setSetupError] = useState('');
   const [setupTestResult, setSetupTestResult] = useState<ApiTestResult | null>(null);
   const [setupTesting, setSetupTesting] = useState(false);
+  const [setupLastTestFingerprint, setSetupLastTestFingerprint] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [restorePrompt, setRestorePrompt] = useState(false);
   const [pendingSession, setPendingSession] = useState<ChatMessage[] | null>(null);
@@ -363,6 +393,38 @@ export function App() {
     if (inputKey === '4') setActiveTab('reply-queue');
   });
 
+  const setupFingerprint = useMemo(() => buildSetupFingerprint(setupDraft), [setupDraft]);
+  const setupNeedsRetest = setupLastTestFingerprint !== setupFingerprint;
+
+  async function runSetupConnectionTest(): Promise<ApiTestResult> {
+    setSetupTesting(true);
+    setSetupError('');
+    setStatus('Testing API connection...');
+    try {
+      const result = await testApiConnection(
+        setupDraft.baseUrl,
+        setupDraft.apiKey,
+        setupDraft.model,
+      );
+      setSetupTestResult(result);
+      setSetupLastTestFingerprint(setupFingerprint);
+      setStatus(result.ok ? 'Connection test passed' : 'Connection test failed');
+      return result;
+    } catch (error) {
+      const failedResult: ApiTestResult = {
+        ok: false,
+        status: null,
+        message: `Connection test crashed.\nDetails: ${error instanceof Error ? error.message : String(error)}\nAction: Verify the backend URL and retry.`,
+      };
+      setSetupTestResult(failedResult);
+      setSetupLastTestFingerprint(setupFingerprint);
+      setStatus('Connection test error');
+      return failedResult;
+    } finally {
+      setSetupTesting(false);
+    }
+  }
+
   async function handleSetupSubmit(value: string) {
     const prompt = value.trim();
     if (!prompt || busy) return;
@@ -372,12 +434,16 @@ export function App() {
 
     if (setupStep === 'baseUrl') {
       setSetupDraft((prev) => ({ ...prev, baseUrl: prompt }));
+      setSetupTestResult(null);
+      setSetupLastTestFingerprint(null);
       setSetupStep('apiKey');
       return;
     }
 
     if (setupStep === 'apiKey') {
       setSetupDraft((prev) => ({ ...prev, apiKey: prompt }));
+      setSetupTestResult(null);
+      setSetupLastTestFingerprint(null);
       setSetupStep('model');
       return;
     }
@@ -387,6 +453,8 @@ export function App() {
       setStatus('Loading model metadata...');
       try {
         const metadata = await lookupModelMetadata(prompt);
+        setSetupTestResult(null);
+        setSetupLastTestFingerprint(null);
         setSetupDraft((prev) => ({ ...prev, model: prompt, modelMetadata: metadata }));
         setSetupStep('confirm');
         setStatus('Review config');
@@ -409,33 +477,26 @@ export function App() {
     }
 
     if (action === 'test') {
-      setSetupTesting(true);
-      setStatus('Testing API connection...');
-      try {
-        const result = await testApiConnection(
-          setupDraft.baseUrl,
-          setupDraft.apiKey,
-          setupDraft.model,
-        );
-        setSetupTestResult(result);
-        setStatus(result.ok ? 'Connection test passed' : 'Connection test failed');
-      } catch (error) {
-        setSetupTestResult({
-          ok: false,
-          status: null,
-          message: `Test error: ${error instanceof Error ? error.message : String(error)}`,
-        });
-        setStatus('Connection test error');
-      } finally {
-        setSetupTesting(false);
-      }
+      await runSetupConnectionTest();
       return;
     }
 
     if (action === 'save') {
       setBusy(true);
-      setStatus('Saving config...');
       try {
+        let result = setupTestResult;
+        if (!result || setupNeedsRetest) {
+          setStatus('Auto-testing config before save...');
+          result = await runSetupConnectionTest();
+        }
+
+        if (!result.ok) {
+          setSetupError(`Cannot save this config yet.\n\n${result.message}`);
+          setStatus('Fix setup before saving');
+          return;
+        }
+
+        setStatus('Saving config...');
         const saved = await saveAppConfig({
           apiCompatibility: 'anthropic-compatible',
           ...setupDraft,
@@ -449,7 +510,7 @@ export function App() {
           ...prev,
           {
             role: 'system',
-            content: `Config saved for ${saved.model}. Agent mode is enabled. Slash commands still work via /help.`,
+            content: formatSavedConfigSummary(saved),
           },
         ]);
       } catch (error) {
@@ -659,6 +720,7 @@ export function App() {
             error={setupError}
             testResult={setupTestResult}
             testing={setupTesting}
+            saveRequiresTest={setupNeedsRetest || !setupTestResult}
             onChange={setInput}
             onSubmit={(value) => void handleSetupSubmit(value)}
             onAction={(action) => void handleSetupAction(action)}

@@ -4,7 +4,7 @@ import Spinner from 'ink-spinner';
 import TextInput from 'ink-text-input';
 import SelectInput from 'ink-select-input';
 
-import type { ApiTestResult, ModelMetadata } from '../config/app-config.js';
+import { configPath, maskSecret, type ApiTestResult, type ModelMetadata } from '../config/app-config.js';
 
 export type SetupStep = 'baseUrl' | 'apiKey' | 'model' | 'confirm';
 
@@ -25,10 +25,29 @@ type SetupScreenProps = {
   error: string;
   testResult: ApiTestResult | null;
   testing: boolean;
+  saveRequiresTest: boolean;
   onChange: (value: string) => void;
   onSubmit: (value: string) => void;
   onAction: (action: ConfirmAction) => void;
 };
+
+function renderTestStatusLabel(testResult: ApiTestResult | null, saveRequiresTest: boolean): {text: string; color: string} {
+  if (!testResult) {
+    return saveRequiresTest
+      ? { text: 'Not tested yet — Save will run a connection test first.', color: 'yellow' }
+      : { text: 'Not tested yet.', color: 'yellow' };
+  }
+
+  if (saveRequiresTest) {
+    return { text: 'Config changed after the last test — Save will re-test automatically.', color: 'yellow' };
+  }
+
+  if (testResult.ok) {
+    return { text: 'Latest connection test passed.', color: 'green' };
+  }
+
+  return { text: 'Latest connection test failed — fix the issue before saving.', color: 'red' };
+}
 
 function stepTitle(step: SetupStep): string {
   switch (step) {
@@ -59,17 +78,18 @@ function stepHint(step: SetupStep, draft: SetupDraft): string {
 export function SetupScreen(props: SetupScreenProps) {
   const metadata = props.draft.modelMetadata;
   const isConfirm = props.step === 'confirm';
+  const testStatus = renderTestStatusLabel(props.testResult, props.saveRequiresTest);
 
   const confirmItems = [
     { label: '🔍  Test Connection  — verify API key works before saving', value: 'test' as const },
-    { label: '💾  Save & Continue  — enter agent mode', value: 'save' as const },
+    { label: '💾  Save & Continue  — auto-test first if needed', value: 'save' as const },
     { label: '← Back to edit model', value: 'back' as const },
   ];
 
   // Update hint for confirm step since it no longer needs text input
   function stepHintUpdated(step: SetupStep, draft: SetupDraft): string {
     if (step === 'confirm') {
-      return 'Choose an action below. Test connection first to make sure the API key works.';
+      return 'Review the config below. Test Connection is explicit, and Save will automatically run the test first if you have not already passed one for the current values.';
     }
     return stepHint(step, draft);
   }
@@ -86,8 +106,9 @@ export function SetupScreen(props: SetupScreenProps) {
         <Text>{stepHintUpdated(props.step, props.draft)}</Text>
         <Text color="gray">Compatibility: anthropic-compatible</Text>
         <Text color="gray">Base URL: {props.draft.baseUrl || '(unset)'}</Text>
-        <Text color="gray">API key: {props.draft.apiKey ? 'configured' : '(unset)'}</Text>
+        <Text color="gray">API key: {props.draft.apiKey ? maskSecret(props.draft.apiKey) : '(unset)'}</Text>
         <Text color="gray">Model: {props.draft.model || '(unset)'}</Text>
+        <Text color={testStatus.color}>Connection test: {testStatus.text}</Text>
       </Box>
 
       {metadata && (
@@ -113,6 +134,12 @@ export function SetupScreen(props: SetupScreenProps) {
           </Text>
           {props.testResult.status != null && (
             <Text color="gray">Status: {props.testResult.status}</Text>
+          )}
+          {props.testResult.endpointType && (
+            <Text color="gray">Endpoint type: {props.testResult.endpointType}</Text>
+          )}
+          {props.testResult.attemptedUrl && (
+            <Text color="gray">Test URL: {props.testResult.attemptedUrl}</Text>
           )}
           <Text>{props.testResult.message}</Text>
         </Box>
@@ -162,7 +189,10 @@ export function SetupScreen(props: SetupScreenProps) {
         )}
       </Box>
 
-      <Text color="gray">Setup flow: base URL → API key → model → test → save</Text>
+      <Box flexDirection="column">
+        <Text color="gray">Setup flow: base URL → API key → model → review → test/save</Text>
+        <Text color="gray">Saved config path: {configPath}</Text>
+      </Box>
     </Box>
   );
 }
