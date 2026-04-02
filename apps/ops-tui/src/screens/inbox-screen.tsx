@@ -1,15 +1,16 @@
 import React, { useState, useCallback } from 'react';
 import { Box, Text, useInput } from 'ink';
-import TextInput from 'ink-text-input';
 import {
   listActiveAlerts,
   ackAlert,
+  ackAlerts,
   dismissAlert,
-  countUnresolvedAlerts,
+  dismissAlerts,
   AlertRow,
   SEVERITY_LABEL,
   SEVERITY_COLOR,
 } from '../storage/alerts.js';
+import { VALID_RULE_TYPES, RULE_TYPE_LABEL, type RuleType } from '../storage/monitor-rules.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -38,6 +39,44 @@ function sourceTypeIcon(t: string): string {
     case 'private': return '👤';
     case 'moments': return '📸';
     default: return '❓';
+  }
+}
+
+type SeverityFilter = 'all' | 'critical' | 'high' | 'medium' | 'low';
+type SourceFilter = 'all' | 'group' | 'private' | 'moments';
+type RuleFilter = 'all' | RuleType;
+type StatusFilter = 'active' | 'new' | 'acked';
+type SortMode = 'severity' | 'source' | 'rule' | 'newest';
+
+const SEVERITY_FILTERS: SeverityFilter[] = ['all', 'critical', 'high', 'medium', 'low'];
+const SOURCE_FILTERS: SourceFilter[] = ['all', 'group', 'private', 'moments'];
+const RULE_FILTERS: RuleFilter[] = ['all', ...VALID_RULE_TYPES];
+const STATUS_FILTERS: StatusFilter[] = ['active', 'new', 'acked'];
+const SORT_MODES: SortMode[] = ['severity', 'source', 'rule', 'newest'];
+
+function cycleValue<T>(values: T[], current: T): T {
+  const idx = values.indexOf(current);
+  return values[(idx + 1) % values.length] ?? values[0];
+}
+
+function severityFilterLabel(value: SeverityFilter): string {
+  return value === 'all' ? 'all' : (SEVERITY_LABEL[value] ?? value);
+}
+
+function sourceFilterLabel(value: SourceFilter): string {
+  return value === 'all' ? 'all' : value;
+}
+
+function ruleFilterLabel(value: RuleFilter): string {
+  return value === 'all' ? 'all' : (RULE_TYPE_LABEL[value] ?? value);
+}
+
+function statusFilterLabel(value: StatusFilter): string {
+  switch (value) {
+    case 'active': return 'all-active';
+    case 'new': return 'new';
+    case 'acked': return 'acked';
+    default: return value;
   }
 }
 
@@ -71,17 +110,30 @@ export function InboxScreen() {
   const [alerts, setAlerts] = useState<AlertRow[]>([]);
   const [focusedIndex, setFocusedIndex] = useState(0);
   const [actionMode, setActionMode] = useState<'navigate' | 'confirm'>('navigate');
-  const [pendingAction, setPendingAction] = useState<'ack' | 'dismiss' | null>(null);
+  const [pendingAction, setPendingAction] = useState<'ack' | 'dismiss' | 'ack-all' | 'dismiss-all' | null>(null);
   const [message, setMessage] = useState('');
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
+  const [ruleFilter, setRuleFilter] = useState<RuleFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
+  const [sortMode, setSortMode] = useState<SortMode>('severity');
 
   const refreshAlerts = useCallback(() => {
     try {
-      const items = listActiveAlerts({ limit: 200 });
+      const items = listActiveAlerts({
+        limit: 200,
+        severity: severityFilter === 'all' ? undefined : severityFilter,
+        source_type: sourceFilter === 'all' ? undefined : sourceFilter,
+        alert_type: ruleFilter === 'all' ? undefined : ruleFilter,
+        status: statusFilter,
+        sort_by: sortMode,
+      });
       setAlerts(items);
+      setFocusedIndex((prev) => Math.max(0, Math.min(prev, Math.max(0, items.length - 1))));
     } catch (error) {
       setMessage(`Error reading alerts: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, []);
+  }, [ruleFilter, severityFilter, sortMode, sourceFilter, statusFilter]);
 
   // Load alerts on mount
   React.useEffect(() => {
@@ -90,7 +142,32 @@ export function InboxScreen() {
 
   // Execute the pending action
   function executeAction() {
-    if (pendingAction === null || focusedIndex < 0 || focusedIndex >= alerts.length) {
+    if (pendingAction === null) {
+      setActionMode('navigate');
+      setPendingAction(null);
+      return;
+    }
+
+    if (pendingAction === 'ack-all' || pendingAction === 'dismiss-all') {
+      const filter = {
+        severity: severityFilter === 'all' ? undefined : severityFilter,
+        source_type: sourceFilter === 'all' ? undefined : sourceFilter,
+        alert_type: ruleFilter === 'all' ? undefined : ruleFilter,
+        status: statusFilter,
+      } as const;
+      const changed = pendingAction === 'ack-all' ? ackAlerts(filter) : dismissAlerts(filter);
+      setMessage(
+        changed > 0
+          ? `${pendingAction === 'ack-all' ? 'Acknowledged' : 'Dismissed'} ${changed} queue item(s)`
+          : `No queue items changed for ${pendingAction === 'ack-all' ? 'ack' : 'dismiss'}-all`,
+      );
+      refreshAlerts();
+      setActionMode('navigate');
+      setPendingAction(null);
+      return;
+    }
+
+    if (focusedIndex < 0 || focusedIndex >= alerts.length) {
       setActionMode('navigate');
       setPendingAction(null);
       return;
@@ -157,10 +234,40 @@ export function InboxScreen() {
         setPendingAction('dismiss');
         setActionMode('confirm');
       }
+    } else if (input === 'A') {
+      if (alerts.length > 0) {
+        setPendingAction('ack-all');
+        setActionMode('confirm');
+      }
+    } else if (input === 'D') {
+      if (alerts.length > 0) {
+        setPendingAction('dismiss-all');
+        setActionMode('confirm');
+      }
     } else if (input === 'r') {
       // Refresh
       refreshAlerts();
       setMessage('Alerts refreshed');
+    } else if (input === 's') {
+      const next = cycleValue(SEVERITY_FILTERS, severityFilter);
+      setSeverityFilter(next);
+      setMessage(`Severity filter: ${severityFilterLabel(next)}`);
+    } else if (input === 'o') {
+      const next = cycleValue(SOURCE_FILTERS, sourceFilter);
+      setSourceFilter(next);
+      setMessage(`Source filter: ${sourceFilterLabel(next)}`);
+    } else if (input === 't') {
+      const next = cycleValue(RULE_FILTERS, ruleFilter);
+      setRuleFilter(next);
+      setMessage(`Rule filter: ${ruleFilterLabel(next)}`);
+    } else if (input === 'f') {
+      const next = cycleValue(STATUS_FILTERS, statusFilter);
+      setStatusFilter(next);
+      setMessage(`Status filter: ${statusFilterLabel(next)}`);
+    } else if (input === 'p') {
+      const next = cycleValue(SORT_MODES, sortMode);
+      setSortMode(next);
+      setMessage(`Sort mode: ${next}`);
     }
   }, { isActive: true });
 
@@ -173,9 +280,12 @@ export function InboxScreen() {
           <Text color="blue">Inbox</Text>
         </Box>
         <Text color="gray">{message}</Text>
+        <Text color="gray">
+          Filters: status={statusFilterLabel(statusFilter)} · severity={severityFilterLabel(severityFilter)} · source={sourceFilterLabel(sourceFilter)} · rule={ruleFilterLabel(ruleFilter)} · sort={sortMode}
+        </Text>
         <Box borderStyle="round" borderColor="gray" paddingX={1} paddingY={0} flexDirection="column">
           <Text color="gray">No active alerts — the watcher hasn't found any matches yet.</Text>
-          <Text color="gray">Press [r] to refresh, or check the Monitor tab for rule status.</Text>
+          <Text color="gray">Press [r] refresh · [f] status · [s] severity · [o] source · [t] rule · [p] sort.</Text>
         </Box>
       </Box>
     );
@@ -197,7 +307,25 @@ export function InboxScreen() {
       {/* Header */}
       <Box borderStyle="round" borderColor="blue" paddingX={1} paddingY={0} justifyContent="space-between">
         <Text color="blue">Inbox</Text>
-        <Text color="gray">{alerts.length} active · [↑↓] navigate · [a] ack · [d] dismiss · [r] refresh</Text>
+        <Text color="gray">{alerts.length} items · [↑↓] navigate · [a/d] single · [A/D] bulk · [r] refresh · [f/s/o/t] filter · [p] sort</Text>
+      </Box>
+
+      <Box marginTop={1}>
+        <Text color="gray">Queue:</Text>
+        <Text> status=</Text>
+        <Text color="blue">{statusFilterLabel(statusFilter)}</Text>
+        <Text color="gray"> · </Text>
+        <Text> severity=</Text>
+        <Text color="yellow">{severityFilterLabel(severityFilter)}</Text>
+        <Text color="gray"> · </Text>
+        <Text>source=</Text>
+        <Text color="cyan">{sourceFilterLabel(sourceFilter)}</Text>
+        <Text color="gray"> · </Text>
+        <Text>rule=</Text>
+        <Text color="magenta">{ruleFilterLabel(ruleFilter)}</Text>
+        <Text color="gray"> · </Text>
+        <Text>sort=</Text>
+        <Text color="green">{sortMode}</Text>
       </Box>
 
       {/* Alert list grouped by severity */}
@@ -267,7 +395,10 @@ export function InboxScreen() {
       {actionMode === 'confirm' && pendingAction && (
         <Box marginTop={1} borderStyle="round" borderColor={pendingAction === 'dismiss' ? 'red' : 'green'} paddingX={1} paddingY={0}>
           <Text>
-            {pendingAction === 'ack' ? 'Acknowledge' : 'Dismiss'} alert #{alerts[focusedIndex]?.id}?
+            {pendingAction === 'ack' && `Acknowledge alert #${alerts[focusedIndex]?.id}?`}
+            {pendingAction === 'dismiss' && `Dismiss alert #${alerts[focusedIndex]?.id}?`}
+            {pendingAction === 'ack-all' && `Acknowledge all ${alerts.length} visible queue item(s)?`}
+            {pendingAction === 'dismiss-all' && `Dismiss all ${alerts.length} visible queue item(s)?`}
           </Text>
           <Text color="green"> [y] confirm</Text>
           <Text color="red"> [n] cancel</Text>
@@ -285,7 +416,7 @@ export function InboxScreen() {
       {alerts.length === 0 && (
         <Box borderStyle="round" borderColor="gray" paddingX={1} paddingY={0} flexDirection="column" marginTop={1}>
           <Text color="gray">No active alerts.</Text>
-          <Text color="gray">Press [r] to refresh, or check the Monitor tab for rule status.</Text>
+          <Text color="gray">Press [r] refresh · [f] status · [s] severity · [o] source · [t] rule · [p] sort.</Text>
         </Box>
       )}
     </Box>

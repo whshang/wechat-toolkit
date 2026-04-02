@@ -16,6 +16,10 @@ export const healthCheckPath = path.join(
 
 /** Path to the metadata.db used by the Python watcher/alerts services. */
 export function metadataDbPath(): string {
+  const override = process.env.WECHAT_TOOLKIT_METADATA_DB;
+  if (override && override.trim()) {
+    return path.resolve(override);
+  }
   const home = process.env.HOME ?? process.env.USERPROFILE ?? '~';
   return path.join(home, '.wechat-toolkit', 'metadata.db');
 }

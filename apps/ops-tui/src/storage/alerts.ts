@@ -1,5 +1,4 @@
 import Database from 'better-sqlite3';
-import path from 'node:path';
 import { metadataDbPath } from '../lib/paths.js';
 
 // Alert row type
@@ -28,7 +27,9 @@ export interface AlertFilter {
   rule_id?: number;
   source_type?: 'group' | 'private' | 'moments';
   severity?: string;
-  status?: string;
+  alert_type?: string;
+  status?: 'new' | 'acked' | 'dismissed' | 'active';
+  sort_by?: 'severity' | 'source' | 'rule' | 'newest';
   limit?: number;
   offset?: number;
 }
@@ -66,8 +67,12 @@ function getAlertDb(): Database.Database {
 export function listActiveAlerts(filter: AlertFilter = {}): AlertRow[] {
   const db = getAlertDb();
   try {
-    let sql = "SELECT * FROM alerts WHERE status IN ('new', 'acked')";
+    let sql = 'SELECT * FROM alerts WHERE 1 = 1';
     const params: any[] = [];
+
+    if (!filter.status || filter.status === 'active') {
+      sql += " AND status IN ('new', 'acked')";
+    }
 
     if (filter.rule_id !== undefined) {
       sql += ' AND rule_id = ?';
@@ -81,21 +86,44 @@ export function listActiveAlerts(filter: AlertFilter = {}): AlertRow[] {
       sql += ' AND severity = ?';
       params.push(filter.severity);
     }
-    if (filter.status) {
+    if (filter.alert_type) {
+      sql += ' AND alert_type = ?';
+      params.push(filter.alert_type);
+    }
+    if (filter.status && filter.status !== 'active') {
       sql += ' AND status = ?';
       params.push(filter.status);
     }
 
-    // Sort by severity (critical first), then by recency
-    sql += ` ORDER BY 
-      CASE severity 
-        WHEN 'critical' THEN 0 
-        WHEN 'high' THEN 1 
-        WHEN 'medium' THEN 2 
-        WHEN 'low' THEN 3 
-        ELSE 4 
-      END,
-      created_at DESC`;
+    const severityOrder = `CASE severity
+      WHEN 'critical' THEN 0
+      WHEN 'high' THEN 1
+      WHEN 'medium' THEN 2
+      WHEN 'low' THEN 3
+      ELSE 4
+    END`;
+    const sourceOrder = `CASE source_type
+      WHEN 'group' THEN 0
+      WHEN 'private' THEN 1
+      WHEN 'moments' THEN 2
+      ELSE 3
+    END`;
+
+    switch (filter.sort_by ?? 'severity') {
+      case 'source':
+        sql += ` ORDER BY ${sourceOrder}, source_name COLLATE NOCASE ASC, ${severityOrder}, created_at DESC`;
+        break;
+      case 'rule':
+        sql += ` ORDER BY alert_type COLLATE NOCASE ASC, ${severityOrder}, created_at DESC`;
+        break;
+      case 'newest':
+        sql += ' ORDER BY created_at DESC';
+        break;
+      case 'severity':
+      default:
+        sql += ` ORDER BY ${severityOrder}, created_at DESC`;
+        break;
+    }
 
     const limit = filter.limit ?? 200;
     const offset = filter.offset ?? 0;
@@ -105,6 +133,41 @@ export function listActiveAlerts(filter: AlertFilter = {}): AlertRow[] {
   } finally {
     db.close();
   }
+}
+
+function getWritableAlertDb(): Database.Database {
+  return new Database(metadataDbPath());
+}
+
+function buildFilterWhere(filter: AlertFilter = {}): { sql: string; params: unknown[] } {
+  let sql = ' WHERE 1 = 1';
+  const params: unknown[] = [];
+
+  if (!filter.status || filter.status === 'active') {
+    sql += " AND status IN ('new', 'acked')";
+  }
+  if (filter.rule_id !== undefined) {
+    sql += ' AND rule_id = ?';
+    params.push(filter.rule_id);
+  }
+  if (filter.source_type) {
+    sql += ' AND source_type = ?';
+    params.push(filter.source_type);
+  }
+  if (filter.severity) {
+    sql += ' AND severity = ?';
+    params.push(filter.severity);
+  }
+  if (filter.alert_type) {
+    sql += ' AND alert_type = ?';
+    params.push(filter.alert_type);
+  }
+  if (filter.status && filter.status !== 'active') {
+    sql += ' AND status = ?';
+    params.push(filter.status);
+  }
+
+  return { sql, params };
 }
 
 /** Get count of unresolved (new+acked) alerts. */
@@ -153,13 +216,43 @@ export function ackAlert(alertId: number): boolean {
 
 /** Dismiss an alert (new/acked -> dismissed). */
 export function dismissAlert(alertId: number): boolean {
-  const db = new Database(metadataDbPath());
+  const db = getWritableAlertDb();
   try {
     const stmt = db.prepare(
       "UPDATE alerts SET status = 'dismissed', is_resolved = 1, resolved_at = datetime('now') WHERE id = ? AND status IN ('new', 'acked')",
     );
     const result = stmt.run(alertId);
     return result.changes > 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** Bulk acknowledge alerts in the current filtered queue. */
+export function ackAlerts(filter: AlertFilter = {}): number {
+  const db = getWritableAlertDb();
+  try {
+    const where = buildFilterWhere({ ...filter, status: filter.status ?? 'active' });
+    const stmt = db.prepare(
+      `UPDATE alerts SET status = 'acked', is_read = 1${where.sql} AND status = 'new'`,
+    );
+    const result = stmt.run(...where.params);
+    return result.changes ?? 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** Bulk dismiss alerts in the current filtered queue. */
+export function dismissAlerts(filter: AlertFilter = {}): number {
+  const db = getWritableAlertDb();
+  try {
+    const where = buildFilterWhere({ ...filter, status: filter.status ?? 'active' });
+    const stmt = db.prepare(
+      `UPDATE alerts SET status = 'dismissed', is_resolved = 1, resolved_at = datetime('now')${where.sql}`,
+    );
+    const result = stmt.run(...where.params);
+    return result.changes ?? 0;
   } finally {
     db.close();
   }
