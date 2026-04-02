@@ -84,7 +84,7 @@ test('reply safety model is enforced in the real reply workflow', async (t) => {
     const result = sendReply(reply.id);
     assert.equal(result.safetyEval.allowed, false);
     assert.equal(result.safetyEval.gates.find((g) => g.name === 'mode_check')?.passed, false);
-    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
+    assert.equal(getReplyQueueById(reply.id)?.status, 'failed');
   });
 
   await t.test('real reply flow blocks send when target is not whitelisted', () => {

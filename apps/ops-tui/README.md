@@ -135,10 +135,35 @@ Required verification rhythm:
 
 Current branch checkpoint: `apps/ops-tui` typecheck has been re-confirmed green in the current phase.
 
+Additional UX/runtime verification completed for inbox + operator workflow:
+- `npm run check:inbox`
+  - verifies active inbox uses real alert rows from `alerts` table
+  - verifies filtering by urgency (`severity`), `source_type`, `alert_type`, and `status`
+  - verifies sorting by urgency/default, source, and rule type
+  - verifies bulk ack / bulk dismiss operate only on the visible filtered queue
+  - verifies dismissed duplicates do not appear as active inbox items
+- `npm run check:operator-workflow`
+  - seeds realistic alert rows across group / private / moments sources
+  - verifies inbox sorting/filtering, unresolved badge counts, and visible queue changes after operator actions
+  - verifies broader operator workflow, not only targeted checks: draft → approved → sent and draft → rejected
+  - verifies enriched reply queue context, safety-gate persistence, and reply audit history
+
+Python runtime verification:
+- `python3 -m pytest tests/test_alerts_dedupe_runtime.py`
+  - verifies repeated events are suppressed while matching alerts are `new` or `acked`
+  - verifies dismissed alerts do not block a newly created alert with the same dedupe key
+
 ## Next steps
 
-- monitor runtime and local inbox state
+- monitor runtime and local inbox state under larger / noisier datasets
 - reply queue data model
 - whitelist / cooldown rules
 - implement and safety-review a real outbound WeChat send bridge before claiming semi-automatic send flow is validated
 - stronger agent orchestration after provider config is stable
+
+## Remaining risks
+
+- Inbox checks currently validate storage/runtime semantics and TUI-facing data ordering, but do not yet perform a fully interactive keystroke-driven Ink snapshot test.
+- Dedupe runtime is verified at the Python alert-creation layer and at inbox visibility level, but not yet with a continuously running watcher loop against a long-lived production metadata DB.
+- The broader operator workflow is validated through local DB-backed runtime scripts; it still stops short of a real outbound WeChat send integration proof.
+- Source/rule sorting is deterministic for current enumerated values; newly introduced source types or rule categories will need explicit ordering rules and regression coverage.
