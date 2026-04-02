@@ -8,6 +8,15 @@ export type ReplyMode = 'suggest' | 'review' | 'auto';
 /** Default recommended mode: approve-then-send */
 export const DEFAULT_REPLY_MODE: ReplyMode = 'review';
 
+/**
+ * Hard runtime guard: automatic sending is not enabled yet.
+ *
+ * We may still preserve the config/schema vocabulary for `auto` because it is
+ * part of the intended product model, but the real runtime must not treat that
+ * as permission to auto-send until the end-to-end outbound send path is proven.
+ */
+export const AUTO_SEND_RUNTIME_ENABLED = false;
+
 /** Result of a single safety gate evaluation */
 export interface GateResult {
   name: GateName;
@@ -276,7 +285,7 @@ export function listWhitelist(): WhitelistEntry[] {
 /**
  * Evaluate all safety gates for a reply.
  * Default mode is approve-then-send (review).
- * No auto-send until ALL gates pass.
+ * No auto-send until ALL gates pass and the runtime explicitly enables it.
  *
  * Gates evaluated in order:
  * 1. Whitelist - target must be on the whitelist
@@ -343,10 +352,13 @@ export function evaluateSafetyGates(
 
   // Gate 5: Mode check
   const replyMode = getReplyMode();
+  const autoModeBlocked = replyMode === 'auto' && !AUTO_SEND_RUNTIME_ENABLED;
   gates.push({
     name: 'mode_check',
-    passed: true,
-    reason: `Reply mode is '${replyMode}' (suggest=manual, review=approve-then-send, auto=auto-send)`,
+    passed: !autoModeBlocked,
+    reason: autoModeBlocked
+      ? `Reply mode is 'auto', but auto-send runtime is still DISABLED until end-to-end safety and outbound delivery are proven`
+      : `Reply mode is '${replyMode}' (suggest=manual, review=approve-then-send, auto=auto-send when explicitly enabled)`,
   });
 
   // Log all gate evaluations to the safety gate log when executing a real runtime check

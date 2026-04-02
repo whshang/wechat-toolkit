@@ -14,6 +14,8 @@ const {
   addKeywordStopword,
   getReplyMode,
   recordCooldownSend,
+  setReplyMode,
+  AUTO_SEND_RUNTIME_ENABLED,
 } = await import('../storage/safety-gate.js');
 const {
   createReplyQueue,
@@ -60,6 +62,28 @@ test('reply safety model is enforced in the real reply workflow', async (t) => {
   await t.test('default send mode remains approve-then-send (review)', () => {
     resetDb();
     assert.equal(getReplyMode(), 'review');
+    assert.equal(AUTO_SEND_RUNTIME_ENABLED, false);
+  });
+
+  await t.test('configured auto mode does not enable automatic sending before runtime proof', () => {
+    resetDb();
+    addToWhitelist('contact', 'contact-1', 'Contact 1', { cooldownSeconds: 0 });
+    setReplyMode('auto');
+    assert.equal(getReplyMode(), 'auto');
+
+    const reply = freshReply('private', 'contact-1', 'safe reply');
+    const approval = approveReply(reply.id);
+
+    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
+    assert.equal(
+      approval.safetyEval.gates.find((g) => g.name === 'mode_check')?.passed,
+      false,
+    );
+
+    const result = sendReply(reply.id);
+    assert.equal(result.safetyEval.allowed, false);
+    assert.equal(result.safetyEval.gates.find((g) => g.name === 'mode_check')?.passed, false);
+    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
   });
 
   await t.test('real reply flow blocks send when target is not whitelisted', () => {
