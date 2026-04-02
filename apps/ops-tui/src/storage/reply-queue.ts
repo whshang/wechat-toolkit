@@ -390,12 +390,30 @@ export interface EnrichedReplyQueueItem extends ReplyQueueRow {
 /** List reply queue items enriched with rule and alert information */
 export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: ReplyQueueRow['status'] | 'draft+pending' } = {}): EnrichedReplyQueueItem[] {
   const db = getDb();
+  const monitorRuleColumns = new Set(
+    (db.pragma('table_info(monitor_rules)') as Array<{ name: string }>).map((col) => col.name),
+  );
+  const alertColumns = new Set(
+    (db.pragma('table_info(alerts)') as Array<{ name: string }>).map((col) => col.name),
+  );
+
+  const ruleNameExpr = monitorRuleColumns.has('name') ? 'mr.name AS rule_name' : 'NULL AS rule_name';
+  const ruleTypeExpr = monitorRuleColumns.has('type') ? 'mr.type AS rule_type' : 'NULL AS rule_type';
+  const ruleConfigExpr = monitorRuleColumns.has('config') ? 'mr.config AS rule_config' : 'NULL AS rule_config';
+  const ruleEnabledExpr = monitorRuleColumns.has('enabled') ? 'mr.enabled AS rule_enabled' : 'NULL AS rule_enabled';
+
+  const alertSeverityExpr = alertColumns.has('severity') ? 'a.severity AS alert_severity' : 'NULL AS alert_severity';
+  const alertSenderNameExpr = alertColumns.has('sender_name') ? 'a.sender_name AS alert_sender_name' : 'NULL AS alert_sender_name';
+  const alertSourceTypeExpr = alertColumns.has('source_type') ? 'a.source_type AS alert_source_type' : 'NULL AS alert_source_type';
+  const alertContentExpr = alertColumns.has('content') ? 'a.content AS alert_content' : 'NULL AS alert_content';
+  const alertSourceNameExpr = alertColumns.has('source_name') ? 'a.source_name AS alert_source_name' : 'NULL AS alert_source_name';
+
   let sql = `
     SELECT
       rq.id, rq.rule_id, rq.alert_id, rq.target_type, rq.target_id,
       rq.generated_reply, rq.source_context, rq.status, rq.created_at, rq.sent_at,
-      mr.name AS rule_name, mr.type AS rule_type, mr.config AS rule_config, mr.enabled AS rule_enabled,
-      a.severity AS alert_severity, a.sender_name AS alert_sender_name, a.source_type AS alert_source_type, a.content AS alert_content, a.source_name AS alert_source_name
+      ${ruleNameExpr}, ${ruleTypeExpr}, ${ruleConfigExpr}, ${ruleEnabledExpr},
+      ${alertSeverityExpr}, ${alertSenderNameExpr}, ${alertSourceTypeExpr}, ${alertContentExpr}, ${alertSourceNameExpr}
     FROM reply_queue rq
     LEFT JOIN monitor_rules mr ON rq.rule_id = mr.id
     LEFT JOIN alerts a ON rq.alert_id = a.id
