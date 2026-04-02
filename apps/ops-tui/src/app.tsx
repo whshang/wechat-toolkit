@@ -12,7 +12,7 @@ import { ReplyQueueScreen } from './screens/reply-queue-screen.js';
 import { SetupScreen, type ConfirmAction, type SetupDraft, type SetupStep } from './screens/setup-screen.js';
 import { clearSession, loadSession, saveSession, getActiveSessionId, resetSessionId } from './storage/session.js';
 import { countUnresolvedAlerts, countAlertsBySeverity } from './storage/alerts.js';
-import { saveMessages as saveMessagesDb, loadMessages as loadMessagesDb } from './storage/messages.js';
+import { loadMessages as loadMessagesDb } from './storage/messages.js';
 
 type TabKey = 'chat' | 'inbox' | 'monitor' | 'reply-queue';
 const tabOrder: TabKey[] = ['chat', 'inbox', 'monitor', 'reply-queue'];
@@ -54,6 +54,21 @@ function deduplicateMessages(messages: ChatMessage[]): ChatMessage[] {
   }
 
   return result;
+}
+
+function replaceStreamingMessage(
+  messages: ChatMessage[],
+  streamingId: string,
+  nextMessage: ChatMessage,
+): ChatMessage[] {
+  const index = messages.findIndex((message) => message.id === streamingId);
+  if (index === -1) {
+    return deduplicateMessages([...messages, nextMessage]);
+  }
+
+  const updated = [...messages];
+  updated[index] = nextMessage;
+  return deduplicateMessages(updated);
 }
 
 /** Categorise common agent / API errors into actionable messages. */
@@ -284,17 +299,6 @@ export function App() {
           setConfig(loaded);
           agentRef.current = createWechatOpsAgent(loaded);
           setSetupMode(false);
-          // Try to restore from SQLite for continuity with the agent
-          try {
-            const sessionId = getActiveSessionId();
-            const dbMessages = loadMessagesDb(sessionId);
-            if (dbMessages.length > 0) {
-              // Restore display messages from SQLite if they differ from JSON cache
-              setMessages([...dbMessages]);
-            }
-          } catch {
-            // Ignore SQLite errors — rely on JSON session
-          }
         }
         setStatus(loaded ? 'Restore previous session?' : 'Setup required');
         return;
@@ -584,7 +588,7 @@ export function App() {
     }
 
     setBusy(true);
-    setMessages((prev) => [...prev, { role: 'user', content: prompt }]);
+    setMessages((prev) => deduplicateMessages([...prev, { role: 'user', content: prompt }]));
 
     // Add streaming placeholder for assistant response
     const streamingId = `stream-${Date.now()}`;
@@ -648,29 +652,15 @@ export function App() {
         } else if (event.type === 'user') {
           numTurns++;
         }
-
-        // Periodically persist to SQLite (every ~2 turns or substantial change)
-        if (fullText.length > 0 && numTurns % 2 === 0) {
-          const sessionId = getActiveSessionId();
-          try {
-            const currentMessages = [
-              { role: 'user' as const, content: prompt },
-              { role: 'assistant' as const, content: fullText },
-            ];
-            saveMessagesDb(sessionId, [...loadMessagesDb(sessionId), ...currentMessages]);
-          } catch {
-            // Ignore SQLite errors during streaming
-          }
-        }
       }
 
       const assistantMsg: ChatMessage = {
         role: 'assistant',
         content: fullText.trim() || '(empty response)',
-        id: undefined, // Use standard message id after streaming completes
+        id: streamingId,
       };
 
-      setMessages((prev) => deduplicateMessages([...prev, assistantMsg]));
+      setMessages((prev) => replaceStreamingMessage(prev, streamingId, assistantMsg));
       const duration = ((Date.now() - startTime) / 1000).toFixed(1);
       setStatus(`Done in ${duration}s · ${numTurns} turns`);
     } catch (error) {

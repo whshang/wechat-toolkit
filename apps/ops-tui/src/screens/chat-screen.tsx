@@ -50,6 +50,8 @@ export function ChatScreen(props: ChatScreenProps) {
   const endpoint = props.config?.baseUrl ?? '—';
   const maskedKey = props.config ? maskSecret(props.config.apiKey) : '—';
   const compat = props.config?.apiCompatibility ?? '—';
+  const contextWindow = props.config?.modelMetadata?.contextWindow;
+  const maxOutput = props.config?.modelMetadata?.maxOutputTokens;
 
   // Find the most recent streaming message
   const streamingMsg = [...props.messages].reverse().find((m) => m.isStreaming) ?? undefined;
@@ -58,42 +60,54 @@ export function ChatScreen(props: ChatScreenProps) {
 
   return (
     <Box flexDirection="column" gap={1}>
-      {/* Config Status Banner */}
+      {/* Config Summary Banner */}
       <Box borderStyle="round" borderColor={isConfigured ? 'green' : 'red'} paddingX={1} paddingY={0}>
         <Box flexDirection="column" gap={0}>
           <Box>
             <Text color={isConfigured ? 'green' : 'red'} bold>
-              {isConfigured ? '✓' : '✗'} Config:
+              {isConfigured ? '✓' : '✗'} Config summary:
             </Text>
             <Text color={isConfigured ? 'green' : 'red'} bold>
               {' '}{isConfigured ? 'Backend configured' : 'Not configured'}
             </Text>
           </Box>
           <Box>
-            <Text color="gray">  Model:       </Text>
+            <Text color="gray">  Model:         </Text>
             <Text>{modelName}</Text>
           </Box>
           <Box>
-            <Text color="gray">  Endpoint:    </Text>
+            <Text color="gray">  Endpoint:      </Text>
             <Text>{endpoint}</Text>
           </Box>
           <Box>
-            <Text color="gray">  API Key:     </Text>
+            <Text color="gray">  API Key:       </Text>
             <Text>{maskedKey}</Text>
           </Box>
           <Box>
             <Text color="gray">  Compatibility: </Text>
             <Text>{compat}</Text>
           </Box>
+          {isConfigured && (
+            <>
+              <Box>
+                <Text color="gray">  Context:       </Text>
+                <Text>{typeof contextWindow === 'number' ? `${contextWindow.toLocaleString()} tokens` : '(unknown)'}</Text>
+              </Box>
+              <Box>
+                <Text color="gray">  Max output:    </Text>
+                <Text>{typeof maxOutput === 'number' ? `${maxOutput.toLocaleString()} tokens` : '(unknown)'}</Text>
+              </Box>
+            </>
+          )}
         </Box>
       </Box>
 
       {/* Header */}
       <Box borderStyle="round" borderColor="cyan" paddingX={1} paddingY={0} flexDirection="column">
         <Text color="cyan" bold>Chat</Text>
-        <Text color="gray">
-          Ask about group chats, private chats, moments, follow-ups, and operational risks.
-        </Text>
+          <Text color="gray">
+            Ask about group chats, private chats, moments, follow-ups, and operational risks.
+          </Text>
       </Box>
 
       {/* Messages Area */}

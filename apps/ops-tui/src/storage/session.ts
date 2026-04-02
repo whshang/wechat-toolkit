@@ -39,6 +39,7 @@ export function resetSessionId(): void {
 }
 
 export type SessionData = {
+  sessionId: string;
   messages: ChatMessage[];
   savedAt: string;
 };
@@ -50,7 +51,7 @@ export async function saveSession(messages: ChatMessage[]): Promise<void> {
   saveMessagesDb(sessionId, messages);
   // Also persist to JSON file for fast warm-start detection
   await fs.mkdir(sessionDir, { recursive: true });
-  const data: SessionData = { messages, savedAt: new Date().toISOString() };
+  const data: SessionData = { sessionId, messages, savedAt: new Date().toISOString() };
   await fs.writeFile(sessionFile, JSON.stringify(data, null, 2) + '\n', 'utf-8');
 }
 
@@ -58,11 +59,18 @@ export async function saveSession(messages: ChatMessage[]): Promise<void> {
 export async function loadSession(): Promise<SessionData | null> {
   try {
     const raw = await fs.readFile(sessionFile, 'utf-8');
-    const data = JSON.parse(raw) as SessionData;
+    const data = JSON.parse(raw) as Partial<SessionData>;
     if (!Array.isArray(data.messages)) return null;
-    // Resolve session ID for subsequent writes
-    resolveSessionId();
-    return data;
+    const sessionId = typeof data.sessionId === 'string' && data.sessionId.trim()
+      ? data.sessionId
+      : getLatestSessionId();
+    if (!sessionId) return null;
+    currentSessionId = sessionId;
+    return {
+      sessionId,
+      messages: data.messages,
+      savedAt: typeof data.savedAt === 'string' ? data.savedAt : new Date().toISOString(),
+    };
   } catch {
     // Fall back to SQLite
     try {
@@ -71,7 +79,7 @@ export async function loadSession(): Promise<SessionData | null> {
       const messages = loadMessagesDb(sessionId);
       if (messages.length === 0) return null;
       currentSessionId = sessionId;
-      return { messages, savedAt: new Date().toISOString() };
+      return { sessionId, messages, savedAt: new Date().toISOString() };
     } catch {
       return null;
     }

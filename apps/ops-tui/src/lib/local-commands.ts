@@ -11,6 +11,27 @@ function truncateStr(str: string, maxLength: number): string {
   return str.slice(0, maxLength - 3) + '...';
 }
 
+function formatConfigSummary(config: OpsTuiConfig): string {
+  const meta = config.modelMetadata ?? {};
+  const contextStr = typeof meta.contextWindow === 'number' ? `${meta.contextWindow.toLocaleString()} tokens` : '(unknown)';
+  const outputStr = typeof meta.maxOutputTokens === 'number' ? `${meta.maxOutputTokens.toLocaleString()} tokens` : '(unknown)';
+  const provider = meta.provider ?? 'anthropic-compatible';
+
+  return [
+    'Config summary',
+    '──────────────',
+    `Status      : ${config.apiCompatibility === 'anthropic-compatible' ? 'Agent mode enabled' : 'Slash fallback only'}`,
+    `Provider    : ${provider}`,
+    `Base URL    : ${config.baseUrl}`,
+    `API Key     : ${maskSecret(config.apiKey)}`,
+    `Model       : ${config.model}`,
+    `Context     : ${contextStr}`,
+    `Max output  : ${outputStr}`,
+    `Config file : ${configPath}`,
+    `Updated at  : ${config.updatedAt}`,
+  ].join('\n');
+}
+
 type LocalCommandResult = {
   text: string;
   status?: string;
@@ -58,19 +79,24 @@ function splitArgs(input: string): string[] {
 
 function helpText(config: OpsTuiConfig | null): string {
   const lines = [
-    'Slash commands:',
+    'WeChat Ops Copilot slash commands',
+    '──────────────────────────────────',
     '',
-    '  /config                      Show current LLM config summary',
-    '  /digest [days]               Read important-group digest',
-    '  /groups [keyword]            List groups or fuzzy-search groups',
-    '  /health                      Run health check',
+    'General',
     '  /help                        Show this help',
-    '  /msg <keyword> [days] [n]    Fetch group messages',
-    '  /notify                      Read moments notifications',
-    '  /recent [limit]              Show recent sessions',
-    '  /search <kw> [days] [n]      Search messages',
     '  /setup                       Re-open configuration wizard',
+    '  /config                      Show current LLM config summary',
+    '  /clear                       Clear the current chat session history',
+    '',
+    'WeChat data',
+    '  /recent [limit]              Show recent sessions',
+    '  /groups [keyword]            List groups or fuzzy-search groups',
+    '  /msg <keyword> [days] [n]    Fetch group messages',
+    '  /search <kw> [days] [n]      Search messages',
+    '  /digest [days]               Read important-group digest',
     '  /sns [days]                  Read moments timeline',
+    '  /notify                      Read moments notifications',
+    '  /health                      Run health check',
     '  /wechat <args...>            Pass through to the local wechat CLI',
   ];
 
@@ -78,6 +104,8 @@ function helpText(config: OpsTuiConfig | null): string {
     lines.push('', 'No LLM config found yet. Complete setup to enable agent mode.');
   } else if (config.apiCompatibility !== 'anthropic-compatible') {
     lines.push('', 'Current provider is not anthropic-compatible, so chat falls back to slash commands.');
+  } else {
+    lines.push('', `Current model: ${config.model}`);
   }
 
   return lines.join('\n');
@@ -113,27 +141,8 @@ export async function executeLocalCommand(input: string, config: OpsTuiConfig | 
       if (!config) {
         return { text: 'No config found. Run /setup to configure the app.', status: 'Config missing' };
       }
-      const meta = config.modelMetadata ?? {};
-      const contextStr = typeof meta.contextWindow === 'number' ? `${meta.contextWindow.toLocaleString()} tokens` : '(unknown)';
-      const outputStr = typeof meta.maxOutputTokens === 'number' ? `${meta.maxOutputTokens.toLocaleString()} tokens` : '(unknown)';
       return {
-        text: [
-          '',
-          '┌───────────────────────────────────────────┐',
-          '│           Current Configuration           │',
-          '├───────────────────────────────────────────┤',
-          `│  Status:        ${config.apiCompatibility === 'anthropic-compatible' ? '✓ Agent mode enabled   ' : '✗ Slash fallback only  '} │`,
-          '├──────────────┬────────────────────────────┤',
-          `│  Base URL     │ ${padEnd(truncateStr(config.baseUrl, 32), 28)} │`,
-          `│  API Key      │ ${padEnd(maskSecret(config.apiKey), 28)} │`,
-          `│  Model        │ ${padEnd(truncateStr(config.model, 32), 28)} │`,
-          `│  Context      │ ${padEnd(contextStr, 28)} │`,
-          `│  Max Output   │ ${padEnd(outputStr, 28)} │`,
-          '└──────────────┴────────────────────────────┘',
-          '',
-          `  Config file: ${configPath}`,
-          `  Last updated: ${config.updatedAt}`,
-        ].join('\n'),
+        text: formatConfigSummary(config),
         status: 'Config',
       };
     case 'recent': {
