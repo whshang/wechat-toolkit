@@ -82,6 +82,27 @@ The following are already verified:
 - TUI launch enters setup mode when no config exists
 - config save/load works with a temporary HOME
 - local `wechat` CLI bridge works for `recent` and `health`
+- reply queue runtime can be exercised end-to-end against the local SQLite runtime layer (draft → approved/rejected/sent/failed, audit log, whitelist/stoplist/cooldown safety gates)
+
+## Actual WeChat message delivery status
+
+Conclusion as of 2026-04-02:
+
+- **Actual outbound WeChat message delivery is NOT currently implemented or verified in this repo.**
+- The current `reply queue` / `sendReply()` path only updates local SQLite state and audit records; it does **not** call WeChat, AppleScript, UI automation, accessibility APIs, or any other outbound send bridge.
+- Therefore the repo has verified **local reply workflow + SQLite runtime behavior**, but **not** real WeChat message delivery.
+
+Evidence:
+
+- `src/storage/reply-queue.ts` marks a reply as `sent` by updating the `reply_queue` row, writing audit logs, and recording cooldowns.
+- No WeChat outbound implementation exists in the codebase (no send bridge via AppleScript / accessibility / UI automation).
+- `src/test/reply-audit-live-check.ts` and `scripts/live-safety-storage-check.ts` validate the local runtime behavior only.
+- `src/storage/safety-gate.ts` explicitly keeps auto-send runtime disabled until end-to-end safety and outbound delivery are proven.
+
+Current blocker to real-world verification:
+
+- The blocking issue is primarily **technical**, not merely environmental: the repository does not yet contain a real WeChat send mechanism to exercise.
+- A live macOS/WeChat environment may be present, but without an outbound bridge there is no safe, supported path in this codebase to prove real message delivery.
 
 ## Branch green discipline
 
@@ -119,5 +140,5 @@ Current branch checkpoint: `apps/ops-tui` typecheck has been re-confirmed green 
 - monitor runtime and local inbox state
 - reply queue data model
 - whitelist / cooldown rules
-- semi-automatic send flow
+- implement and safety-review a real outbound WeChat send bridge before claiming semi-automatic send flow is validated
 - stronger agent orchestration after provider config is stable
