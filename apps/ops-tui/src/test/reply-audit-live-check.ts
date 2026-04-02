@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
-import { getDb, closeDb, dbPath } from '../storage/db.js';
-import {
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'reply-audit-live-'));
+process.env.HOME = testHome;
+process.env.WECHAT_TOOLKIT_METADATA_DB = path.join(testHome, '.wechat-toolkit', 'metadata.db');
+
+const { getDb, closeDb, dbPath } = await import('../storage/db.js');
+const {
   createReplyQueue,
   getReplyQueueById,
   listReplyQueue,
@@ -11,12 +19,12 @@ import {
   approveReply,
   sendReply,
   rejectReply,
-} from '../storage/reply-queue.js';
-import {
+} = await import('../storage/reply-queue.js');
+const {
   addToWhitelist,
   removeFromWhitelist,
   getSafetyGateLog,
-} from '../storage/safety-gate.js';
+} = await import('../storage/safety-gate.js');
 
 type VerificationResult = {
   replyId: string;
@@ -30,7 +38,7 @@ type VerificationResult = {
   dbPath: string;
 };
 
-const RULE_ID = 'live-verify-reply-audit-rule';
+const RULE_ID = 910100;
 const ALERT_ID_SEND = 910001;
 const ALERT_ID_REJECT = 910002;
 const TARGET_ID_SEND = 'live-verify-contact-send';
@@ -39,9 +47,9 @@ const TARGET_ID_REJECT = 'live-verify-contact-reject';
 function cleanupPreviousArtifacts() {
   const db = getDb();
 
-  db.prepare('DELETE FROM safety_gate_log WHERE reply_id IN (SELECT id FROM reply_queue WHERE rule_id = ?)').run(RULE_ID);
-  db.prepare('DELETE FROM reply_audit_log WHERE reply_id IN (SELECT id FROM reply_queue WHERE rule_id = ?)').run(RULE_ID);
-  db.prepare('DELETE FROM reply_queue WHERE rule_id = ?').run(RULE_ID);
+  db.prepare('DELETE FROM safety_gate_log WHERE reply_id IN (SELECT id FROM reply_queue WHERE rule_id = ?)').run(String(RULE_ID));
+  db.prepare('DELETE FROM reply_audit_log WHERE reply_id IN (SELECT id FROM reply_queue WHERE rule_id = ?)').run(String(RULE_ID));
+  db.prepare('DELETE FROM reply_queue WHERE rule_id = ?').run(String(RULE_ID));
   db.prepare('DELETE FROM alerts WHERE id IN (?, ?)').run(ALERT_ID_SEND, ALERT_ID_REJECT);
   db.prepare('DELETE FROM monitor_rules WHERE id = ?').run(RULE_ID);
   db.prepare('DELETE FROM send_cooldown WHERE target_id IN (?, ?)').run(TARGET_ID_SEND, TARGET_ID_REJECT);
@@ -54,9 +62,9 @@ function seedRuleAndAlerts() {
   const db = getDb();
 
   db.prepare(
-    `INSERT INTO monitor_rules (id, name, type, pattern, reply_template)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(RULE_ID, 'Live Reply/Audit Verification Rule', 'keyword_match', 'runtime-proof', 'verified reply');
+    `INSERT INTO monitor_rules (id, type, config, enabled, match_count)
+     VALUES (?, ?, ?, 1, 0)`
+  ).run(RULE_ID, 'keyword_match', JSON.stringify({ keywords: ['runtime-proof'] }));
 
   db.prepare(
     `INSERT INTO alerts (
@@ -102,7 +110,7 @@ function runVerification(): VerificationResult {
   addToWhitelist('contact', TARGET_ID_SEND, 'Live Verify Contact Send', { cooldownSeconds: 0 });
 
   const created = createReplyQueue(
-    RULE_ID,
+    String(RULE_ID),
     String(ALERT_ID_SEND),
     'private',
     TARGET_ID_SEND,
@@ -111,13 +119,13 @@ function runVerification(): VerificationResult {
   );
   assert.equal(created.status, 'draft');
 
-  const listed = listReplyQueue({ rule_id: RULE_ID });
+  const listed = listReplyQueue({ rule_id: String(RULE_ID) });
   assert.ok(listed.some((item) => item.id === created.id), 'created reply should be listable');
 
-  const enriched = listEnrichedReplyQueue({ rule_id: RULE_ID });
+  const enriched = listEnrichedReplyQueue({ rule_id: String(RULE_ID) });
   const enrichedCreated = enriched.find((item) => item.id === created.id);
   assert.ok(enrichedCreated, 'created reply should be enriched-list readable');
-  assert.equal(enrichedCreated?.rule_display_name, 'Live Reply/Audit Verification Rule');
+  assert.equal(enrichedCreated?.rule_display_name, 'keyword:runtime-proof');
   assert.equal(enrichedCreated?.alert_sender_name, 'Verifier Sender Send');
   assert.equal(enrichedCreated?.alert_source_type, 'private');
 
@@ -143,7 +151,7 @@ function runVerification(): VerificationResult {
   assert.ok(safetyGateLog.length >= 10, 'approve + send should each log 5 safety gates');
 
   const rejected = createReplyQueue(
-    RULE_ID,
+    String(RULE_ID),
     String(ALERT_ID_REJECT),
     'private',
     TARGET_ID_REJECT,
@@ -175,4 +183,5 @@ try {
   console.log(JSON.stringify({ ok: true, result }, null, 2));
 } finally {
   closeDb();
+  fs.rmSync(testHome, { recursive: true, force: true });
 }

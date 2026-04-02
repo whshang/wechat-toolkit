@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const dbHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ops-tui-test-home-'));
 process.env.HOME = dbHome;
+process.env.WECHAT_TOOLKIT_METADATA_DB = path.join(dbHome, '.wechat-toolkit', 'metadata.db');
 
 const { closeDb, dbPath, getDb } = await import('../storage/db.js');
 const {
@@ -32,24 +33,24 @@ function withDb<T>(fn: (db: import('better-sqlite3').Database) => T): T {
 function seedRuleAndAlert(targetType: 'group' | 'private', targetId: string) {
   withDb((db) => {
     db.prepare(
-      `INSERT INTO monitor_rules (id, name, type, pattern, reply_template)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run('rule-1', 'Runtime Safety Rule', 'keyword_match', 'ping', 'pong');
+      `INSERT INTO monitor_rules (id, type, config, enabled, match_count)
+       VALUES (?, ?, ?, 1, 0)`
+    ).run(1, 'keyword_match', JSON.stringify({ keywords: ['ping'] }));
 
     db.prepare(
-      `INSERT INTO alerts (rule_id, alert_type, source_type, source_id, content)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run('rule-1', 'keyword_match', targetType, targetId, 'hello');
+      `INSERT INTO alerts (id, rule_id, alert_type, severity, source_type, source_id, source_name, content, status, is_read, is_resolved)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', 0, 0)`
+    ).run(1, 1, 'keyword_match', 'medium', targetType, targetId, 'Runtime Source', 'hello');
   });
 }
 
 function freshReply(targetType: 'group' | 'private', targetId: string, content: string) {
-  return createReplyQueue('rule-1', '1', targetType, targetId, content, 'context');
+  return createReplyQueue('1', '1', targetType, targetId, content, 'context');
 }
 
 function resetDb() {
   closeDb();
-  fs.rmSync(path.dirname(dbPath), { recursive: true, force: true });
+  fs.rmSync(dbPath, { force: true });
   seedRuleAndAlert('private', 'contact-1');
 }
 
@@ -94,7 +95,7 @@ test('reply safety model is enforced in the real reply workflow', async (t) => {
     const result = sendReply(reply.id);
     assert.equal(result.safetyEval.allowed, false);
     assert.equal(result.safetyEval.gates.find((g) => g.name === 'whitelist')?.passed, false);
-    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
+    assert.equal(getReplyQueueById(reply.id)?.status, 'failed');
   });
 
   await t.test('real reply flow blocks send during cooldown and does not auto-send', () => {
@@ -108,7 +109,7 @@ test('reply safety model is enforced in the real reply workflow', async (t) => {
 
     assert.equal(result.safetyEval.allowed, false);
     assert.equal(result.safetyEval.gates.find((g) => g.name === 'cooldown')?.passed, false);
-    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
+    assert.equal(getReplyQueueById(reply.id)?.status, 'failed');
   });
 
   await t.test('real reply flow blocks stoplisted target', () => {
@@ -121,7 +122,7 @@ test('reply safety model is enforced in the real reply workflow', async (t) => {
     const result = sendReply(reply.id);
     assert.equal(result.safetyEval.allowed, false);
     assert.equal(result.safetyEval.gates.find((g) => g.name === 'stoplist')?.passed, false);
-    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
+    assert.equal(getReplyQueueById(reply.id)?.status, 'failed');
   });
 
   await t.test('real reply flow blocks keyword stoplist content', () => {
@@ -137,7 +138,7 @@ test('reply safety model is enforced in the real reply workflow', async (t) => {
     const result = sendReply(reply.id);
     assert.equal(result.safetyEval.allowed, false);
     assert.equal(result.safetyEval.gates.find((g) => g.name === 'keyword_stoplist')?.passed, false);
-    assert.equal(getReplyQueueById(reply.id)?.status, 'approved');
+    assert.equal(getReplyQueueById(reply.id)?.status, 'failed');
   });
 
   await t.test('real reply flow sends only after all safety gates pass', () => {

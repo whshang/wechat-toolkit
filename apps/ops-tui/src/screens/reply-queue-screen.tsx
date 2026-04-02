@@ -10,6 +10,7 @@ import {
   editReplyText,
   updateReplyStatus,
   getReplySafetyInfo,
+  getAuditHistory,
   type EnrichedReplyQueueItem,
 } from '../storage/reply-queue.js';
 import {
@@ -470,8 +471,15 @@ function DetailPanel({ item, safety }: { item: EnrichedReplyQueueItem; safety: R
         <Text color="gray"> {nbsp} </Text>
         <Text color="gray">Source: </Text>
         <Text color="gray">{item.alert_source_type ?? item.target_type}</Text>
+        {item.alert_source_name && <><Text color="gray"> {nbsp} </Text><Text color="white">{item.alert_source_name}</Text></>}
         {item.alert_severity && item.alert_severity.toLowerCase() === 'critical' && <><Text color="gray"> {nbsp} </Text><Text color="redBright">{emojiWarn} URGENT</Text></>}
       </Box>
+      {item.alert_content && (
+        <Box>
+          <Text color="gray">Alert: </Text>
+          <Text color="white">{truncate(item.alert_content, 100)}</Text>
+        </Box>
+      )}
       <Box>
         <Text color="gray">Target: </Text>
         <Text>{item.target_type === 'private' ? emojiUser + ' Contact' : emojiGroup + ' Group'} </Text>
@@ -493,6 +501,14 @@ function DetailPanel({ item, safety }: { item: EnrichedReplyQueueItem; safety: R
           {safety.safetyEval.allowed ? <Text color="green">{emojiCheck} All gates pass</Text> : <Text color="yellow">Awaiting approval</Text>}
         </Box>
       )}
+      <Box flexDirection="column">
+        <Text color="gray">Audit:</Text>
+        {getAuditHistory(item.id).slice(-5).map((entry) => (
+          <Text key={entry.id} dimColor>
+            {'  '}[{entry.action}] {truncate(entry.detail ?? `${entry.actor}`, 80)}
+          </Text>
+        ))}
+      </Box>
     </Box>
   );
 }

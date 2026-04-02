@@ -1,9 +1,15 @@
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-import { metadataDbPath } from '../src/lib/paths.js';
-import { closeDb, dbPath, getDb } from '../src/storage/db.js';
-import {
+const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'live-safety-storage-'));
+process.env.HOME = tempHome;
+process.env.WECHAT_TOOLKIT_METADATA_DB = path.join(tempHome, '.wechat-toolkit', 'metadata.db');
+
+const { metadataDbPath } = await import('../src/lib/paths.js');
+const { closeDb, dbPath, getDb } = await import('../src/storage/db.js');
+const {
   addToStoplist,
   addToWhitelist,
   getSafetyGateLog,
@@ -13,14 +19,14 @@ import {
   recordCooldownSend,
   removeFromStoplist,
   removeFromWhitelist,
-} from '../src/storage/safety-gate.js';
-import {
+} = await import('../src/storage/safety-gate.js');
+const {
   approveReply,
   createReplyQueue,
   getAuditHistory,
   getReplyQueueById,
   sendReply,
-} from '../src/storage/reply-queue.js';
+} = await import('../src/storage/reply-queue.js');
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) {
@@ -30,6 +36,15 @@ function assert(condition: unknown, message: string): asserts condition {
 
 function logStep(message: string): void {
   console.log(`\n== ${message}`);
+}
+
+function hashCode(input: string): number {
+  let hash = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash = ((hash << 5) - hash) + input.charCodeAt(i);
+    hash |= 0;
+  }
+  return hash;
 }
 
 const runId = `live-safety-${new Date().toISOString().replace(/[:.TZ-]/g, '').slice(0, 14)}`;
@@ -57,23 +72,28 @@ function snapshotCounts(db: Database.Database): Record<string, number> {
   );
 }
 
+function ruleNumericId(label: string): number {
+  return Math.abs(hashCode(`${runId}-rule-${label}`));
+}
+
 function insertRuleAndAlert(
   targetType: 'group' | 'private',
   targetId: string,
   label: string,
 ): { ruleId: string; alertId: string } {
   const db = getDb();
-  const ruleId = `${runId}-rule-${label}`;
+  const numericRuleId = ruleNumericId(label);
+  const ruleId = String(numericRuleId);
 
   db.prepare(
-    `INSERT INTO monitor_rules (id, name, type, pattern, reply_template)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(ruleId, `Live Safety ${label}`, 'keyword_match', label, `reply for ${label}`);
+    `INSERT INTO monitor_rules (id, type, config, enabled, match_count)
+     VALUES (?, ?, ?, 1, 0)`,
+  ).run(numericRuleId, 'keyword_match', JSON.stringify({ keywords: [label, runId] }));
 
   const alertInsert = db.prepare(
-    `INSERT INTO alerts (rule_id, alert_type, source_type, source_id, source_name, content)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(ruleId, 'keyword_match', targetType, targetId, `Source ${label}`, `content for ${label}`);
+    `INSERT INTO alerts (rule_id, alert_type, severity, source_type, source_id, source_name, content, status, is_read, is_resolved)
+     VALUES (?, ?, 'medium', ?, ?, ?, ?, 'new', 0, 0)`,
+  ).run(numericRuleId, 'keyword_match', targetType, targetId, `Source ${label}`, `content for ${label}`);
 
   const alertId = String(alertInsert.lastInsertRowid);
   return { ruleId, alertId };
@@ -93,8 +113,16 @@ function cleanup(): void {
     cooldownTargetId,
     stoplistTargetId,
   );
-  db.prepare('DELETE FROM alerts WHERE rule_id LIKE ?').run(`${runId}-rule-%`);
-  db.prepare('DELETE FROM monitor_rules WHERE id LIKE ?').run(`${runId}-rule-%`);
+  db.prepare('DELETE FROM alerts WHERE source_id IN (?, ?, ?)').run(
+    whitelistTargetId,
+    cooldownTargetId,
+    stoplistTargetId,
+  );
+  db.prepare('DELETE FROM monitor_rules WHERE id IN (?, ?, ?)').run(
+    ruleNumericId('whitelist'),
+    ruleNumericId('cooldown'),
+    ruleNumericId('stoplist'),
+  );
   removeFromWhitelist('contact', whitelistTargetId);
   removeFromWhitelist('contact', cooldownTargetId);
   removeFromWhitelist('contact', stoplistTargetId);
@@ -171,7 +199,7 @@ try {
   const cooldownSend = sendReply(cooldownReply.id);
   assert(cooldownSend.safetyEval.allowed === false, 'send should be blocked while target is on cooldown');
   assert(cooldownSend.safetyEval.gates.some((gate) => gate.name === 'cooldown' && gate.passed === false), 'cooldown gate should fail');
-  assert(getReplyQueueById(cooldownReply.id)?.status === 'approved', 'blocked send should leave reply approved');
+  assert(getReplyQueueById(cooldownReply.id)?.status === 'failed', 'blocked send should mark reply as failed for auditability');
 
   const cooldownAudit = getAuditHistory(cooldownReply.id);
   assert(cooldownAudit.some((row) => row.action === 'failed'), 'blocked send should create failed audit log');
@@ -198,7 +226,7 @@ try {
   const stoplistSend = sendReply(stoplistReply.id);
   assert(stoplistSend.safetyEval.allowed === false, 'stoplisted target should block send');
   assert(stoplistSend.safetyEval.gates.some((gate) => gate.name === 'stoplist' && gate.passed === false), 'stoplist gate should fail');
-  assert(getReplyQueueById(stoplistReply.id)?.status === 'approved', 'stoplist-blocked reply should remain approved');
+  assert(getReplyQueueById(stoplistReply.id)?.status === 'failed', 'stoplist-blocked reply should mark reply as failed');
 
   const finalSnapshot = snapshotCounts(db);
   console.log('final-before-cleanup=', finalSnapshot);
@@ -206,4 +234,5 @@ try {
 } finally {
   cleanup();
   closeDb();
+  fs.rmSync(tempHome, { recursive: true, force: true });
 }

@@ -11,6 +11,9 @@ export interface ReplyQueueRow {
   source_context: string | null;
   status: 'draft' | 'pending' | 'approved' | 'rejected' | 'sent' | 'failed';
   created_at: string;
+  approved_at?: string | null;
+  rejected_at?: string | null;
+  last_error?: string | null;
   sent_at: string | null;
 }
 
@@ -134,12 +137,12 @@ export function listReplyQueue(filter: ReplyQueueFilter = {}): ReplyQueueRow[] {
     params.push(filter.status);
   }
   if (filter.rule_id) {
-    sql += ' AND rule_id = ?';
-    params.push(filter.rule_id);
+    sql += ' AND CAST(rule_id AS TEXT) = ?';
+    params.push(String(filter.rule_id));
   }
   if (filter.alert_id) {
-    sql += ' AND alert_id = ?';
-    params.push(filter.alert_id);
+    sql += ' AND CAST(alert_id AS TEXT) = ?';
+    params.push(String(filter.alert_id));
   }
   if (filter.target_type) {
     sql += ' AND target_type = ?';
@@ -220,8 +223,7 @@ export function approveReply(replyId: string): {
     throw new Error(`Cannot approve: invalid transition from ${current.status}`);
   }
 
-  const now = new Date().toISOString();
-  db.prepare(`UPDATE reply_queue SET status = 'approved' WHERE id = ?`).run(replyId);
+  db.prepare(`UPDATE reply_queue SET status = 'approved', approved_at = datetime('now'), rejected_at = NULL, last_error = NULL WHERE id = ?`).run(replyId);
   addAuditLog(replyId, 'approved', 'user', `Reply approved (status: ${current.status} → approved)`);
 
   // Evaluate safety gates (always, for audit trail)
@@ -275,6 +277,7 @@ export function sendReply(replyId: string): {
     // can retry after cooldown expiry or after policy changes.
     const failedGates = safetyEval.gates.filter(g => !g.passed);
     const reasons = failedGates.map(g => `${g.name}: ${g.reason}`).join('; ');
+    db.prepare(`UPDATE reply_queue SET status = 'failed', last_error = ? WHERE id = ?`).run(reasons, replyId);
     addAuditLog(replyId, 'failed', 'system', `Send blocked by safety gates: ${reasons}`);
 
     return {
@@ -285,8 +288,7 @@ export function sendReply(replyId: string): {
   }
 
   // All gates passed — execute send
-  const now = new Date().toISOString();
-  db.prepare(`UPDATE reply_queue SET status = 'sent', sent_at = ? WHERE id = ?`).run(now, replyId);
+  db.prepare(`UPDATE reply_queue SET status = 'sent', sent_at = datetime('now'), last_error = NULL WHERE id = ?`).run(replyId);
   addAuditLog(replyId, 'sent', 'system', `Reply sent successfully after all safety gates passed`);
 
   // Record cooldown for this target
@@ -318,7 +320,7 @@ export function editReplyText(
     throw new Error(`Cannot edit reply: status is '${current.status}'`);
   }
 
-  db.prepare(`UPDATE reply_queue SET generated_reply = ? WHERE id = ?`).run(newText, replyId);
+  db.prepare(`UPDATE reply_queue SET generated_reply = ?, last_error = NULL WHERE id = ?`).run(newText, replyId);
   addAuditLog(replyId, 'edited', 'user', `Reply text edited (was ${current.generated_reply.length} chars, now ${newText.length} chars)`);
 
   return getReplyQueueById(replyId);
@@ -335,7 +337,7 @@ export function rejectReply(replyId: string, reason?: string): ReplyQueueRow | u
     throw new Error(`Cannot reject: invalid transition from ${current.status}`);
   }
 
-  db.prepare(`UPDATE reply_queue SET status = 'rejected' WHERE id = ?`).run(replyId);
+  db.prepare(`UPDATE reply_queue SET status = 'rejected', rejected_at = datetime('now') WHERE id = ?`).run(replyId);
   addAuditLog(replyId, 'rejected', 'user', `Reply rejected${reason ? `: ${reason}` : ''}`);
 
   return getReplyQueueById(replyId);
@@ -385,6 +387,10 @@ export interface EnrichedReplyQueueItem extends ReplyQueueRow {
   alert_sender_name: string | null;
   /** Source type of the originating alert (group/private/moments) */
   alert_source_type: string | null;
+  /** Source name of the originating alert */
+  alert_source_name?: string | null;
+  /** Original alert content preview */
+  alert_content?: string | null;
 }
 
 /** List reply queue items enriched with rule and alert information */
@@ -397,7 +403,7 @@ export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: Rep
     (db.pragma('table_info(alerts)') as Array<{ name: string }>).map((col) => col.name),
   );
 
-  const ruleNameExpr = monitorRuleColumns.has('name') ? 'mr.name AS rule_name' : 'NULL AS rule_name';
+  const ruleNameExpr = 'NULL AS rule_name';
   const ruleTypeExpr = monitorRuleColumns.has('type') ? 'mr.type AS rule_type' : 'NULL AS rule_type';
   const ruleConfigExpr = monitorRuleColumns.has('config') ? 'mr.config AS rule_config' : 'NULL AS rule_config';
   const ruleEnabledExpr = monitorRuleColumns.has('enabled') ? 'mr.enabled AS rule_enabled' : 'NULL AS rule_enabled';
@@ -415,7 +421,7 @@ export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: Rep
       ${ruleNameExpr}, ${ruleTypeExpr}, ${ruleConfigExpr}, ${ruleEnabledExpr},
       ${alertSeverityExpr}, ${alertSenderNameExpr}, ${alertSourceTypeExpr}, ${alertContentExpr}, ${alertSourceNameExpr}
     FROM reply_queue rq
-    LEFT JOIN monitor_rules mr ON rq.rule_id = mr.id
+     LEFT JOIN monitor_rules mr ON CAST(rq.rule_id AS TEXT) = CAST(mr.id AS TEXT)
     LEFT JOIN alerts a ON rq.alert_id = a.id
     WHERE 1=1
   `;
@@ -432,8 +438,8 @@ export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: Rep
     }
   }
   if (filter.rule_id) {
-    sql += ' AND rq.rule_id = ?';
-    params.push(filter.rule_id);
+    sql += ' AND CAST(rq.rule_id AS TEXT) = ?';
+    params.push(String(filter.rule_id));
   }
   if (filter.target_type) {
     sql += ' AND rq.target_type = ?';
@@ -491,7 +497,7 @@ export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: Rep
       }
     }
     if (!ruleDisplayName) {
-      ruleDisplayName = `rule:${(row.rule_id ?? '??').slice(0, 8)}`;
+      ruleDisplayName = `rule:${String(row.rule_id ?? '??')}`;
     }
 
     return {
@@ -509,6 +515,8 @@ export function listEnrichedReplyQueue(filter: ReplyQueueFilter & { status?: Rep
       alert_severity: row.alert_severity,
       alert_sender_name: row.alert_sender_name,
       alert_source_type: row.alert_source_type,
+      alert_source_name: row.alert_source_name,
+      alert_content: row.alert_content,
     };
   });
 }
