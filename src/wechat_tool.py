@@ -84,8 +84,11 @@ def main():
 
     if cmd == "recent":
         limit = int(args[1]) if len(args) > 1 else 20
-        for s in get_recent_sessions(cache, limit):
-            print(f"{s['time']} | {s['sender'] or s['username']}: {s['summary']}")
+        contacts = resolve_contacts(cache)
+        for s in get_recent_sessions(cache, limit, contacts=contacts):
+            tag = {"群聊": "👥", "私聊": "💬", "公众号": "📢",
+                   "系统通知": "🔔", "其他": "❓"}.get(s["type"], "❓")
+            print(f"{s['time']} {tag}{s['type']} | {s['display']}: {s['summary']}")
 
     elif cmd == "groups":
         if len(args) > 1 and args[1] == "search":

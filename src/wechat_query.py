@@ -201,8 +201,24 @@ def get_messages(cache: dict, chatroom_id: str, days: int = 7,
     return messages
 
 
-def get_recent_sessions(cache: dict, limit: int = 20) -> list:
-    """获取最近会话"""
+def _classify_session(username: str) -> str:
+    """根据 username 判断会话类型"""
+    if username.endswith("@chatroom"):
+        return "群聊"
+    if username.startswith("gh_"):
+        return "公众号"
+    if username in ("weixin", "weixingzhushou", "newsapp", "newsvideo",
+                    "filehelper", "floatbottle", "medianote",
+                    "brandsessionholder", "brandservicesessionholder"):
+        return "系统通知"
+    if username.startswith("wxid_") or "@" in username or username[0].isupper():
+        return "私聊"
+    return "其他"
+
+
+def get_recent_sessions(cache: dict, limit: int = 20,
+                        contacts: dict = None) -> list:
+    """获取最近会话，解析联系人名称并分类"""
     db_base = get_db_base()
     key = get_key(cache, "session/session.db")
     if not key:
@@ -218,8 +234,15 @@ def get_recent_sessions(cache: dict, limit: int = 20) -> list:
     for line in result.split("\n"):
         parts = line.split("|")
         if len(parts) >= 4:
+            username = parts[1].strip()
+            stype = _classify_session(username)
+            display = (contacts.get(username, username)
+                       if contacts else username)
+            if display == username and parts[2].strip():
+                display = parts[2].strip()
             sessions.append({
-                "time": parts[0].strip(), "username": parts[1].strip(),
+                "time": parts[0].strip(), "username": username,
+                "display": display, "type": stype,
                 "sender": parts[2].strip(), "summary": parts[3].strip()
             })
     return sessions
